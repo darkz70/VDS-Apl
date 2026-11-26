@@ -208,6 +208,10 @@ class DraftStore:
             _atomic_write_json(self.path, self._data)
             return dict(draft)
 
+    def count(self) -> int:
+        with self._lock:
+            return len(self._data["drafts"])
+
     def delete(self, user_id: int) -> None:
         with self._lock:
             if self._data["drafts"].pop(str(int(user_id)), None) is not None:

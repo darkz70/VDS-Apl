@@ -13,11 +13,13 @@ PREMIUM_EMOJI; иначе подставляется обычный символ
 """
 from __future__ import annotations
 
+import importlib.metadata
 import logging
 import math
 import re
 import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
@@ -131,19 +133,185 @@ def strip_premium(text: str) -> str:
     return _PREMIUM_TAG_RE.sub(lambda m: m.group(1), render(text, premium=False))
 
 
-def _send_rendered(func, args: tuple, text: str, kwargs: dict):
-    """Отправка с откатом на обычные эмодзи, если премиум-эмодзи не приняты."""
+def plain_text(text: str) -> str:
+    """Мини-разметка -> обычный читаемый текст (без parse_mode)."""
+    text = str(text or "")
+    out, pos = [], 0
+    for match in _TOKEN_RE.finditer(text):
+        out.append(_unescape(text[pos:match.start()]))
+        bold = match.group("bold")
+        italic = match.group("italic")
+        code = match.group("code")
+        label = match.group("label")
+        url = match.group("url")
+        emoji = match.group("emoji")
+        if bold is not None:
+            out.append(_unescape(bold))
+        elif italic is not None:
+            out.append(_unescape(italic))
+        elif code is not None:
+            out.append(_unescape(code))
+        elif label is not None:
+            out.append(f"{_unescape(label)} ({url})")
+        else:
+            out.append(cfg.EMOJI_FALLBACK.get(emoji, ""))
+        pos = match.end()
+    out.append(_unescape(text[pos:]))
+    return "".join(out)
+
+
+def _unescape(chunk: str) -> str:
+    return re.sub(r"\\(.)", r"\1", chunk, flags=re.DOTALL)
+
+
+def _keyboard_buttons(kb) -> list:
+    return [button for row in (getattr(kb, "keyboard", None) or []) for button in row]
+
+
+def _keyboard_has_style(kb) -> bool:
+    return any(getattr(button, "style", None) for button in _keyboard_buttons(kb))
+
+
+def _without_styles(kb):
+    """Копия клавиатуры без цветов — на случай, если Telegram их не принял."""
     try:
-        return func(*args, render(text), **kwargs)
-    except telebot.apihelper.ApiTelegramException as exc:
-        if not cfg.PREMIUM_EMOJI or "emoji" not in str(exc).lower():
-            raise
-        log.warning("Премиум-эмодзи отклонены Telegram, отправляю обычные: %s", exc)
-        return func(*args, strip_premium(text), **kwargs)
+        data = kb.to_dict()
+    except Exception:  # noqa: BLE001 — экзотическая клавиатура: отдаём как есть
+        return kb
+    for row in data.get("inline_keyboard", []):
+        for button in row:
+            button.pop("style", None)
+    try:
+        return types.InlineKeyboardMarkup.de_json(data)
+    except Exception:  # noqa: BLE001
+        return kb
+
+
+def _call_without_parse_mode(func, args: tuple, text: str, kwargs: dict):
+    """Последний рубеж: отправляем обычный текст без разметки."""
+    old_mode = getattr(bot, "parse_mode", None)
+    bot.parse_mode = None
+    try:
+        return func(*args, text, **kwargs)
+    finally:
+        bot.parse_mode = old_mode
+
+
+def _is_formatting_error(exc: Exception) -> bool:
+    description = str(exc).lower()
+    return any(marker in description for marker in (
+        "parse entities", "can't parse", "can't find end", "unsupported start tag",
+        "style", "button", "emoji", "entity",
+    ))
+
+
+def _send_rendered(func, args: tuple, text: str, kwargs: dict):
+    """Отправка с пошаговым упрощением, чтобы сообщение не терялось.
+
+    1. премиум-эмодзи + цветные кнопки + MarkdownV2;
+    2. без премиум-эмодзи;
+    3. без цветов у кнопок;
+    4. обычный текст без разметки.
+    Если Telegram ругается не на оформление (бот заблокирован, чат не найден),
+    ошибка сразу пробрасывается наверх.
+    """
+    kb = kwargs.get("reply_markup")
+    has_style = kb is not None and _keyboard_has_style(kb)
+    attempts: list[tuple[str, dict, bool]] = [(render(text), dict(kwargs), False)]
+    if cfg.PREMIUM_EMOJI:
+        attempts.append((strip_premium(text), dict(kwargs), False))
+    if has_style:
+        attempts.append((
+            render(text, premium=False),
+            {**kwargs, "reply_markup": _without_styles(kb)},
+            False,
+        ))
+    plain_kwargs = dict(kwargs)
+    if has_style:
+        plain_kwargs["reply_markup"] = _without_styles(kb)
+    attempts.append((plain_text(text), plain_kwargs, True))
+    if kb is not None:
+        # совсем крайний случай: клавиатура отклонена — доставляем хотя бы текст
+        no_kb = {key: value for key, value in plain_kwargs.items()
+                 if key != "reply_markup"}
+        attempts.append((plain_text(text), no_kb, True))
+
+    last_error = None
+    for index, (body, extra, no_parse_mode) in enumerate(attempts):
+        try:
+            if no_parse_mode:
+                return _call_without_parse_mode(func, args, body, extra)
+            return func(*args, body, **extra)
+        except telebot.apihelper.ApiTelegramException as exc:
+            if not _is_formatting_error(exc):
+                raise
+            last_error = exc
+            log.warning(
+                "Отправка не удалась (%s), пробую вариант %s/%s",
+                exc, index + 2, len(attempts),
+            )
+    raise last_error
 
 
 def send_msg(chat_id: int, text: str, **kwargs):
     return _send_rendered(bot.send_message, (chat_id,), text, kwargs)
+
+
+# --- Диагностика ошибок ---------------------------------------------------
+_last_error: str = ""
+_error_reported_at: dict[str, float] = {}
+
+
+def _lib_version() -> str:
+    try:
+        return importlib.metadata.version("pyTelegramBotAPI")
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def _supports_button_style() -> bool:
+    """Умеет ли установленная версия библиотеки передавать цвет кнопок."""
+    try:
+        types.InlineKeyboardButton(text="t", callback_data="c", style="primary")
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _notify_error(exception: Exception) -> None:
+    """Пишем администраторам о падении обработчика (не чаще раза в 5 минут)."""
+    key = f"{type(exception).__name__}:{str(exception)[:80]}"
+    now = time.monotonic()
+    if now - _error_reported_at.get(key, 0.0) < 300:
+        return
+    _error_reported_at[key] = now
+    text = (
+        "⚠️ Ошибка в боте\n"
+        f"{type(exception).__name__}: {str(exception)[:600]}\n\n"
+        "Подробности — в логах Bothost. /diag — диагностика."
+    )
+    for admin_id in cfg.ADMIN_IDS:
+        try:
+            _call_without_parse_mode(bot.send_message, (admin_id,), text, {})
+        except Exception:  # noqa: BLE001 — нечего делать, если админ недоступен
+            log.exception("Не удалось сообщить об ошибке админу %s", admin_id)
+
+
+class _ErrorReporter(telebot.ExceptionHandler):
+    def handle(self, exception):
+        return report_exception(exception)
+
+
+def report_exception(exception: Exception) -> bool:
+    """Глобальный обработчик: логируем, сообщаем админам, не роняем поллинг."""
+    global _last_error
+    _last_error = f"{type(exception).__name__}: {str(exception)[:300]}"
+    log.exception("Ошибка при обработке обновления", exc_info=exception)
+    _notify_error(exception)
+    return True
+
+
+bot.exception_handler = _ErrorReporter()
 
 
 def edit_msg(text: str, **kwargs):
@@ -593,7 +761,8 @@ def show_help(uid: int, st: dict) -> None:
         "",
         "__Пока заявка на рассмотрении, подать вторую нельзя.__",
         "",
-        "**Для администраторов:** /apps — последние заявки, /getemoji — ID премиум-эмодзи.",
+        "**Для администраторов:** /apps — последние заявки, "
+        "/diag — диагностика, /getemoji — ID премиум-эмодзи.",
     ])
     show_screen(uid, st, text, markup([[("◀️ В меню", "menu:main")]], uid), "menu")
 
@@ -1193,6 +1362,31 @@ def cmd_my(message):
         return
     st = get_state(message.from_user.id) or {"user": user_info(message.from_user)}
     show_my(message.from_user.id, st)
+
+
+@bot.message_handler(commands=["diag"])
+def cmd_diag(message):
+    uid = message.from_user.id
+    if not is_admin(uid):
+        send_msg(message.chat.id, "⛔ Команда доступна только администраторам.")
+        return
+    send_msg(
+        message.chat.id,
+        "\n".join([
+            "🩺 **Диагностика**",
+            DIVIDER,
+            f"Python: `{sys.version.split()[0]}`",
+            f"pyTelegramBotAPI: `{_lib_version()}`",
+            f"parse_mode: `{bot.parse_mode}`",
+            f"Цветные кнопки: `{'да' if _supports_button_style() else 'нет'}`",
+            f"Премиум-эмодзи: `{len(cfg.PREMIUM_EMOJI)}`",
+            f"Админы: `{', '.join(map(str, cfg.ADMIN_IDS))}`",
+            f"Данные: `{cfg.DATA_DIR}`",
+            f"Заявок: `{len(store.recent(10 ** 6))}` · "
+            f"черновиков: `{drafts.count()}`",
+            f"Последняя ошибка: `{_last_error or 'нет'}`",
+        ]),
+    )
 
 
 @bot.message_handler(commands=["style", "color", "theme"])

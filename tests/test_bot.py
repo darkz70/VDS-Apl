@@ -818,6 +818,16 @@ class BotFlowTests(unittest.TestCase):
         self.assertIn("PREMIUM_EMOJI=", text)
         self.assertIn("Premium", text)
 
+    def test_diag_for_admin_and_denied_for_others(self):
+        admin = cfg.ADMIN_IDS[0]
+        self.say(admin, "/diag")
+        text = self.last_plain(admin)
+        self.assertIn("Диагностика", text)
+        self.assertIn("pyTelegramBotAPI", text)
+        self.assertIn("parse_mode", text)
+        self.say(1701, "/diag")
+        self.assertIn("только администраторам", self.last_plain(1701))
+
     def test_admin_card_has_sections(self):
         self.submit_helper(1640)
         card = self.card_calls()[0]["params"]["text"]
@@ -925,6 +935,107 @@ class PremiumFallbackTests(unittest.TestCase):
         with mock.patch.object(botmod.bot, "send_message", fake_send):
             with self.assertRaises(ApiTelegramException):
                 botmod.send_msg(1, "текст")
+
+
+class SendFallbackTests(unittest.TestCase):
+    """Если Telegram отклонил разметку/цвета, сообщение всё равно уходит."""
+
+    def setUp(self):
+        from telebot.apihelper import ApiTelegramException
+        self.ApiError = ApiTelegramException
+
+    def _error(self, description: str):
+        return self.ApiError(
+            "sendMessage", "https://api.telegram.org",
+            {"ok": False, "error_code": 400, "description": description},
+        )
+
+    def test_style_rejected_falls_back_to_plain_keyboard(self):
+        from unittest import mock
+
+        calls = []
+
+        def fake_send(chat_id, text, **kwargs):
+            calls.append((text, kwargs))
+            if len(calls) == 1:
+                raise self._error("Bad Request: BUTTON_STYLE_INVALID")
+            return "ok"
+
+        with mock.patch.object(botmod.bot, "send_message", fake_send):
+            result = botmod.send_msg(1, "**Меню**", reply_markup=botmod.main_menu_kb(1))
+
+        self.assertEqual(result, "ok")
+        self.assertEqual(len(calls), 2)
+        keyboard = calls[1][1]["reply_markup"].to_dict()["inline_keyboard"]
+        self.assertFalse(any("style" in button for row in keyboard for button in row))
+        self.assertIn("*Меню*", calls[1][0])
+
+    def test_parse_error_falls_back_to_plain_text(self):
+        from unittest import mock
+
+        calls = []
+
+        def fake_send(chat_id, text, **kwargs):
+            calls.append((text, kwargs))
+            if len(calls) == 1:
+                raise self._error("Bad Request: can't parse entities")
+            return "ok"
+
+        original_mode = botmod.bot.parse_mode
+        with mock.patch.object(botmod.bot, "send_message", fake_send):
+            botmod.send_msg(1, "**Жирный** текст с точкой.")
+        self.assertEqual(len(calls), 2)
+        plain, _ = calls[1]
+        self.assertEqual(plain, "Жирный текст с точкой.")
+        self.assertNotIn("\\", plain)
+        self.assertEqual(botmod.bot.parse_mode, original_mode)
+
+    def test_keyboard_rejected_still_delivers_text(self):
+        from unittest import mock
+
+        calls = []
+
+        def fake_send(chat_id, text, **kwargs):
+            calls.append((text, kwargs))
+            if "reply_markup" in kwargs:
+                raise self._error("Bad Request: can't parse entities: unsupported keyboard")
+            return "ok"
+
+        with mock.patch.object(botmod.bot, "send_message", fake_send):
+            result = botmod.send_msg(1, "**Меню**", reply_markup=botmod.main_menu_kb(1))
+        self.assertEqual(result, "ok")
+        self.assertNotIn("reply_markup", calls[-1][1])
+        self.assertEqual(calls[-1][0], "Меню")
+
+    def test_plain_text_conversion(self):
+        text = "**Жирный** __курсив__ [ссылка](http://x) :crown: и `код`"
+        plain = botmod.plain_text(text)
+        self.assertEqual(plain, "Жирный курсив ссылка (http://x) 👑 и код")
+        # экранирование снимается, разметка не показывается
+        self.assertEqual(botmod.plain_text("Цена 1\\.5"), "Цена 1.5")
+
+    def test_exception_reporter_reports_to_admins(self):
+        from unittest import mock
+
+        sent = []
+        original_error = botmod._last_error
+        botmod._error_reported_at.clear()
+
+        def fake_send(chat_id, text, **kwargs):
+            sent.append((chat_id, text))
+            return "ok"
+
+        try:
+            with mock.patch.object(botmod.bot, "send_message", fake_send):
+                handled = botmod.report_exception(RuntimeError("тестовая ошибка"))
+            self.assertTrue(handled)
+            self.assertIn("RuntimeError", botmod._last_error)
+        finally:
+            botmod._last_error = original_error
+            botmod._error_reported_at.clear()
+
+        self.assertEqual({chat for chat, _ in sent}, set(cfg.ADMIN_IDS))
+        self.assertTrue(all("тестовая ошибка" in text for _, text in sent))
 
 
 class ValidationTests(unittest.TestCase):
