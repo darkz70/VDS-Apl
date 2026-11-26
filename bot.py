@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib.metadata
 import logging
 import math
+import os
 import re
 import sys
 import threading
@@ -269,6 +270,22 @@ def send_msg(chat_id: int, text: str, **kwargs):
 # --- Диагностика ошибок ---------------------------------------------------
 _last_error: str = ""
 _error_reported_at: dict[str, float] = {}
+
+
+# Версия сборки: меняется при каждом заметном обновлении кода, чтобы по /diag
+# было видно, что на хостинге действительно новый файл, а не старый.
+BOT_VERSION = "2026.11.10"
+
+
+def build_stamp() -> str:
+    """Версия + время изменения bot.py — помогает отличить старую сборку."""
+    try:
+        changed = datetime.fromtimestamp(
+            os.path.getmtime(os.path.abspath(__file__))
+        ).strftime("%d.%m.%Y %H:%M")
+    except OSError:
+        changed = "?"
+    return f"{BOT_VERSION} · файл от {changed}"
 
 
 def _lib_version() -> str:
@@ -1331,6 +1348,7 @@ def cmd_diag(message):
         "\n".join([
             "🩺 **Диагностика**",
             DIVIDER,
+            f"Сборка: `{build_stamp()}`",
             f"Python: `{sys.version.split()[0]}`",
             f"pyTelegramBotAPI: `{_lib_version()}`",
             f"parse_mode: `{bot.parse_mode}`",
@@ -1664,7 +1682,8 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(1)
-    log.info("Запуск бота. Администраторы заявок: %s", ", ".join(map(str, cfg.ADMIN_IDS)))
+    log.info("Запуск бота %s. Администраторы заявок: %s",
+             build_stamp(), ", ".join(map(str, cfg.ADMIN_IDS)))
     log.info("Хранилище: %s", cfg.DB_PATH)
     try:
         me = bot.get_me()
