@@ -787,6 +787,8 @@ class BotFlowTests(unittest.TestCase):
         self.assertIn("Сборка", text)
         self.assertIn(botmod.BOT_VERSION, text)
         self.assertIn("Цветные кнопки", text)
+        self.assertIn("Клавиатура меню", text)
+        self.assertIn("Последний откат", text)
         self.say(1701, "/diag")
         self.assertIn("только администраторам", self.last_plain(1701))
 
@@ -925,20 +927,35 @@ class SendFallbackTests(unittest.TestCase):
 
         calls = []
 
+        def has_style(markup):
+            return any("style" in button
+                       for row in markup.to_dict()["inline_keyboard"] for button in row)
+
         def fake_send(chat_id, text, **kwargs):
             calls.append((text, kwargs))
-            if len(calls) == 1:
+            markup = kwargs.get("reply_markup")
+            if markup is not None and has_style(markup):
                 raise self._error("Bad Request: BUTTON_STYLE_INVALID")
             return "ok"
 
-        with mock.patch.object(botmod.bot, "send_message", fake_send):
-            result = botmod.send_msg(1, "**Меню**", reply_markup=botmod.main_menu_kb(1))
+        original_fallback = botmod._last_fallback
+        botmod._last_fallback = None
+        try:
+            with mock.patch.object(botmod.bot, "send_message", fake_send):
+                result = botmod.send_msg(1, "**Меню**", reply_markup=botmod.main_menu_kb(1))
+            recorded = botmod._last_fallback
+        finally:
+            botmod._last_fallback = original_fallback
 
         self.assertEqual(result, "ok")
-        self.assertEqual(len(calls), 2)
-        keyboard = calls[1][1]["reply_markup"].to_dict()["inline_keyboard"]
-        self.assertFalse(any("style" in button for row in keyboard for button in row))
-        self.assertIn("*Меню*", calls[1][0])
+        # цвета не сдаём сразу: сначала пробуем обычный текст с теми же кнопками
+        self.assertEqual(calls[1][0], "Меню")
+        self.assertTrue(has_style(calls[1][1]["reply_markup"]))
+        # а когда и так не вышло — убираем цвета
+        final_kb = calls[-1][1]["reply_markup"].to_dict()["inline_keyboard"]
+        self.assertFalse(any("style" in button for row in final_kb for button in row))
+        self.assertIsNotNone(recorded)
+        self.assertIn("BUTTON_STYLE_INVALID", recorded)
 
     def test_parse_error_falls_back_to_plain_text(self):
         from unittest import mock

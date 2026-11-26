@@ -211,43 +211,56 @@ def _is_formatting_error(exc: Exception) -> bool:
     ))
 
 
+_last_fallback: str | None = None
+
+
+def _note_fallback(step: int, total: int, error: Exception | None) -> None:
+    """Запоминаем, что сообщение ушло упрощённым: видно в /diag."""
+    global _last_fallback
+    _last_fallback = f"{step}/{total}: {error}"
+
+
 def _send_with_fallbacks(call, text: str, kwargs: dict):
     """Отправка с пошаговым упрощением, чтобы сообщение не терялось.
 
+    Порядок откатов выбран так, чтобы как можно дольше сохранять оформление:
     1. премиум-эмодзи + цветные кнопки + MarkdownV2;
-    2. без премиум-эмодзи;
-    3. без цветов у кнопок;
-    4. обычный текст без разметки.
-    Если Telegram ругается не на оформление (бот заблокирован, чат не найден),
-    ошибка сразу пробрасывается наверх.
+    2. без премиум-эмодзи (если они настроены);
+    3. обычный текст без разметки, но **с цветными кнопками**;
+    4. обычный текст + кнопки без цветов;
+    5. обычный текст вообще без клавиатуры.
+
+    Ошибки, не связанные с оформлением (бот заблокирован, чат не найден),
+    сразу пробрасываются наверх.
     """
     kb = kwargs.get("reply_markup")
     has_style = kb is not None and _keyboard_has_style(kb)
+    no_style = (
+        {**kwargs, "reply_markup": _without_styles(kb)} if has_style else dict(kwargs)
+    )
+    no_kb = {key: value for key, value in kwargs.items() if key != "reply_markup"}
+    plain = plain_text(text)
+
     attempts: list[tuple[str, dict, bool]] = [(render(text), dict(kwargs), False)]
     if cfg.PREMIUM_EMOJI:
         attempts.append((strip_premium(text), dict(kwargs), False))
+    attempts.append((plain, dict(kwargs), True))
     if has_style:
-        attempts.append((
-            render(text, premium=False),
-            {**kwargs, "reply_markup": _without_styles(kb)},
-            False,
-        ))
-    plain_kwargs = dict(kwargs)
-    if has_style:
-        plain_kwargs["reply_markup"] = _without_styles(kb)
-    attempts.append((plain_text(text), plain_kwargs, True))
+        attempts.append((plain, no_style, True))
     if kb is not None:
         # совсем крайний случай: клавиатура отклонена — доставляем хотя бы текст
-        no_kb = {key: value for key, value in plain_kwargs.items()
-                 if key != "reply_markup"}
-        attempts.append((plain_text(text), no_kb, True))
+        attempts.append((plain, no_kb, True))
 
-    last_error = None
+    last_error: Exception | None = None
     for index, (body, extra, no_parse_mode) in enumerate(attempts):
         try:
-            if no_parse_mode:
-                return _call_without_parse_mode_call(call, body, extra)
-            return call(body, extra)
+            result = (
+                _call_without_parse_mode_call(call, body, extra)
+                if no_parse_mode else call(body, extra)
+            )
+            if index:
+                _note_fallback(index + 1, len(attempts), last_error)
+            return result
         except telebot.apihelper.ApiTelegramException as exc:
             if not _is_formatting_error(exc):
                 raise
@@ -256,6 +269,8 @@ def _send_with_fallbacks(call, text: str, kwargs: dict):
                 "Отправка не удалась (%s), пробую вариант %s/%s",
                 exc, index + 2, len(attempts),
             )
+    if last_error is not None:
+        _note_fallback(len(attempts), len(attempts), last_error)
     raise last_error
 
 
@@ -274,7 +289,7 @@ _error_reported_at: dict[str, float] = {}
 
 # Версия сборки: меняется при каждом заметном обновлении кода, чтобы по /diag
 # было видно, что на хостинге действительно новый файл, а не старый.
-BOT_VERSION = "2026.11.10"
+BOT_VERSION = "2026.11.10.2"
 
 
 def build_stamp() -> str:
@@ -594,14 +609,13 @@ def _edit_or_send(chat_id: int, message_id: int | None, text: str, kb) -> int:
                 chat_id=chat_id,
                 message_id=message_id,
                 reply_markup=kb,
-                disable_web_page_preview=True,
-            )
+                    )
             return message_id
         except Exception as exc:  # noqa: BLE001 — сетевые/API ошибки не должны ломать сценарий
             if "message is not modified" in str(exc).lower():
                 return message_id
             log.warning("Не удалось отредактировать сообщение %s: %s", message_id, exc)
-    msg = send_msg(chat_id, text, reply_markup=kb, disable_web_page_preview=True)
+    msg = send_msg(chat_id, text, reply_markup=kb)
     return msg.message_id
 
 
@@ -1060,7 +1074,7 @@ def notify_admins(app: dict) -> None:
     for admin_id in cfg.ADMIN_IDS:
         try:
             msg = send_msg(
-                admin_id, text, reply_markup=kb, disable_web_page_preview=True
+                admin_id, text, reply_markup=kb
             )
             store.record_admin_message(app["id"], admin_id, msg.message_id)
         except Exception:  # noqa: BLE001 — один недоступный админ не должен блокировать второго
@@ -1112,7 +1126,7 @@ def finalize(app_id: int, status: str, admin_id: int, admin_name: str,
         return None
     try:
         send_msg(
-            app["user_id"], user_decision_text(app), disable_web_page_preview=True
+            app["user_id"], user_decision_text(app)
         )
     except Exception:  # noqa: BLE001 — заявитель мог заблокировать бота
         log.exception("Не удалось уведомить заявителя %s", app["user_id"])
@@ -1124,8 +1138,7 @@ def finalize(app_id: int, status: str, admin_id: int, admin_name: str,
                 chat_id=int(admin_key),
                 message_id=int(message_id),
                 reply_markup=types.InlineKeyboardMarkup(),  # убираем кнопки решения
-                disable_web_page_preview=True,
-            )
+                    )
         except Exception:  # noqa: BLE001
             log.exception("Не удалось обновить карточку у %s", admin_key)
     log.info("Заявка №%s: %s (админ %s)", app_id, status, admin_id)
@@ -1254,7 +1267,7 @@ def handle_admin_text(message, text: str) -> None:
             + "\n\n__Это служебное сообщение. Новая заявка — /start.__"
         )
         try:
-            send_msg(app["user_id"], body, disable_web_page_preview=True)
+            send_msg(app["user_id"], body)
             close_admin_prompt(uid, st, "✅ Сообщение доставлено заявителю.")
         except Exception:  # noqa: BLE001
             log.exception("Не удалось доставить сообщение заявителю %s", app["user_id"])
@@ -1283,7 +1296,6 @@ def cmd_start(message):
     draft = drafts.get(uid)
     msg = send_msg(
         uid, main_menu_text(uid, draft), reply_markup=main_menu_kb(uid, draft),
-        disable_web_page_preview=True,
     )
     set_state(uid, {
         "flow": "menu",
@@ -1305,7 +1317,6 @@ def cmd_cancel(message):
         uid,
         "❌ Действие отменено. Черновик заявки удалён.\n\n" + main_menu_text(uid),
         reply_markup=main_menu_kb(uid),
-        disable_web_page_preview=True,
     )
     set_state(uid, {
         "flow": "menu", "message_id": msg.message_id,
@@ -1337,6 +1348,18 @@ def cmd_my(message):
     show_my(message.from_user.id, st)
 
 
+def _menu_kb_summary() -> str:
+    """Что именно уходит в кнопках меню: видно, есть ли поле style."""
+    try:
+        kb = main_menu_kb(None).to_dict()["inline_keyboard"]
+    except Exception as exc:  # noqa: BLE001
+        return f"ошибка сборки: {exc}"
+    return ", ".join(
+        f"{button['text']}={button.get('style', '—')}"
+        for row in kb for button in row
+    )
+
+
 @bot.message_handler(commands=["diag"])
 def cmd_diag(message):
     uid = message.from_user.id
@@ -1358,7 +1381,9 @@ def cmd_diag(message):
             f"Данные: `{cfg.DATA_DIR}`",
             f"Заявок: `{len(store.recent(10 ** 6))}` · "
             f"черновиков: `{drafts.count()}`",
+            f"Клавиатура меню: `{_menu_kb_summary()}`",
             f"Последняя ошибка: `{_last_error or 'нет'}`",
+            f"Последний откат: `{_last_fallback or 'нет'}`",
         ]),
     )
 
