@@ -177,6 +177,39 @@ LINK_ALLOWED_DOMAINS = (
 # --- Антиспам: кулдаун на отправку заявок (по умолчанию 1 час) ------------
 APPLICATION_COOLDOWN_SEC = _env_int("APPLICATION_COOLDOWN_SEC", 3600)
 
+# --- Премium-эмодзи и «плоские» замены -----------------------------------
+# В текстах бота можно писать токены вида :crown: — если для ключа задан ID
+# премиум-эмодзи, он отправится как кастомный эмодзи (MarkdownV2: ![emoji](tg://emoji?id=...)).
+# Если ID нет (или Telegram его не принял), подставится обычный символ из EMOJI_FALLBACK.
+EMOJI_FALLBACK: dict[str, str] = {
+    "bot": "🏛",
+    "apply": "📝",
+    "docs": "📚",
+    "staff": "🛠",
+    "check": "✅",
+    "cross": "❌",
+    "clock": "⏳",
+    "link": "🔗",
+    "fire": "🔥",
+    "crown": "👑",
+    "style": "🎨",
+    "user": "👤",
+}
+
+
+def _premium_emoji() -> dict[str, str]:
+    """PREMIUM_EMOJI="crown=5368324170671202286,fire=5368324170671202287"."""
+    result: dict[str, str] = {}
+    for pair in _env("PREMIUM_EMOJI").split(","):
+        key, _, value = pair.partition("=")
+        key, value = key.strip().lstrip(":").rstrip(":"), value.strip()
+        if key and value.isdigit():
+            result[key] = value
+    return result
+
+
+PREMIUM_EMOJI: dict[str, str] = _premium_emoji()
+
 # --- Оформление: цвет кнопок ---------------------------------------------
 # С Bot API 9.4 (февраль 2026) Telegram разрешает три цвета кнопок:
 # primary (синий), success (зелёный), danger (красный). Пользователь выбирает

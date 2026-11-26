@@ -9,6 +9,7 @@ import atexit
 import itertools
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 import shutil
 import tempfile
@@ -55,6 +56,20 @@ def _message(uid: int, mid: int, text: str) -> dict:
 
 def _message_update(uid: int, text: str, mid: int = 10) -> dict:
     return {"update_id": next(UPDATE_IDS), "message": _message(uid, mid, text)}
+
+
+def plain(text: str) -> str:
+    """Снимает MarkdownV2-экранирование для сравнений."""
+    return re.sub(r"\\(.)", r"\1", text)
+
+
+def _custom_emoji_update(uid: int, emoji_id: str = "5368324170671202286") -> dict:
+    update = _message_update(uid, "🔥")
+    update["message"]["entities"] = [{
+        "type": "custom_emoji", "offset": 0, "length": 2,
+        "custom_emoji_id": emoji_id,
+    }]
+    return update
 
 
 def _callback_update(uid: int, data: str, mid: int) -> dict:
@@ -206,6 +221,14 @@ class BotFlowTests(unittest.TestCase):
 
     def last_text(self, uid: int) -> str:
         return self.last_call(uid)["params"].get("text", "")
+
+    @staticmethod
+    def plain(text: str) -> str:
+        """Снимает MarkdownV2-экранирование, чтобы сравнивать человеческий текст."""
+        return re.sub(r"\\(.)", r"\1", text)
+
+    def last_plain(self, uid: int) -> str:
+        return self.plain(self.last_text(uid))
 
     def last_msg_id(self, uid: int) -> int:
         return self.last_call(uid)["result"]["message_id"]
@@ -416,21 +439,27 @@ class BotFlowTests(unittest.TestCase):
         self.say(admin_id, "Мало опыта в вики-разметке")
         self.assertEqual(botmod.store.get(app_id)["status"], "rejected")
         self.assertIn("отклонена", self.last_text(uid))
-        self.assertIn("Мало опыта в вики-разметке", self.last_text(uid))
+        self.assertIn("Мало опыта в вики-разметке", self.last_plain(uid))
 
-    def test_html_escaped_in_admin_card(self):
+    def test_markdown_injection_is_escaped(self):
+        """Пользовательский текст не может сломать MarkdownV2-разметку."""
         uid = 666
         self.say(uid, "/start")
         self.click(uid, "menu:apply")
         self.click(uid, f"role:{cfg.HELPER}")
-        self.say(uid, "<script>alert('x')</script> & <b>жирный</b>")
+        payload = "*жирный* _курсив_ [ссылка](http://evil) `код` и <b>html</b>"
+        self.say(uid, payload)
         total = len(cfg.ROLES[cfg.HELPER]["questions"])
         self.fill_answers(uid, ["Ответ %d" % i for i in range(2, total + 1)])
         self.click(uid, "form:submit")
         card_text = self.card_calls()[0]["params"]["text"]
-        self.assertIn("&lt;script&gt;", card_text)
-        self.assertNotIn("<script>", card_text)
-        self.assertIn("&amp;", card_text)
+        # Спецсимволы пользователя экранированы — токены не срабатывают
+        self.assertIn(r"\*жирный\*", card_text)
+        self.assertIn(r"\[ссылка\]", card_text)
+        self.assertIn(r"\`код\`", card_text)
+        self.assertNotIn("(http://evil)", card_text)
+        # HTML-теги в MarkdownV2 — обычный текст, вреда не несут
+        self.assertIn("<b>html</b>", self.plain(card_text))
 
     def test_no_second_pending_application(self):
         uid = 888
@@ -509,7 +538,7 @@ class BotFlowTests(unittest.TestCase):
         self.say(uid, "/start")
         self.click(uid, "menu:apply")
         self.assertIn("не чаще", self.last_text(uid))
-        self.assertIn("мин.", self.last_text(uid))
+        self.assertIn("мин.", self.last_plain(uid))
         self.assertNotIn("Выберите направление", self.last_text(uid))
 
         # Имитируем, что с момента отправки прошёл час с лишним
@@ -665,7 +694,7 @@ class BotFlowTests(unittest.TestCase):
         self.say(uid, "https://twitch.tv/new_channel")
         # Возвращаемся к проверке, правка уже в тексте
         self.assertIn("Проверьте заявку", self.last_text(uid))
-        self.assertIn("twitch.tv/new_channel", self.last_text(uid))
+        self.assertIn("twitch.tv/new_channel", self.last_plain(uid))
 
         self.click(uid, "form:submit")
         app = botmod.store.recent(1)[0]
@@ -754,13 +783,123 @@ class BotFlowTests(unittest.TestCase):
         self.assertIn("Выберите направление", self.last_text(uid))
         self.assertIsNone(botmod.drafts.get(uid))
 
+    def test_getemoji_requires_admin(self):
+        self.say(1700, "/getemoji")
+        self.assertIn("только администраторам", self.last_plain(1700))
+
+    def test_premium_emoji_id_is_reported_to_admin(self):
+        admin = cfg.ADMIN_IDS[0]
+        self.push(_custom_emoji_update(admin, "5368324170671202286"))
+        self.assertIn("5368324170671202286", self.last_text(admin))
+        self.assertIn("PREMIUM_EMOJI", self.last_text(admin))
+
     def test_admin_card_has_sections(self):
         self.submit_helper(1640)
         card = self.card_calls()[0]["params"]["text"]
-        for expected in ("🆕 <b>Заявка №0001</b>", "Анкета", "7 вопросов",
+        for expected in ("🆕 *Заявка №0001*", "Анкета", "вопросов: 7",
                          "Статус", "На рассмотрении"):
             with self.subTest(expected=expected):
                 self.assertIn(expected, card)
+
+
+class RenderTests(unittest.TestCase):
+    """Мини-Markdown -> MarkdownV2: разметка, экранирование, премиум-эмодзи."""
+
+    def test_plain_text_is_escaped(self):
+        rendered = botmod.render("Цена 1.5! (важно) + ещё - ок")
+        self.assertIn(r"1\.5\!", rendered)
+        self.assertIn(r"\(важно\)", rendered)
+        self.assertIn(r"\+", rendered)
+        self.assertNotIn("\\.", rendered.replace(r"\\.", "", 1)[:0])
+
+    def test_inline_tokens(self):
+        rendered = botmod.render("**жирный** и __курсив__ и `код`")
+        self.assertEqual(plain(rendered), "*жирный* и _курсив_ и `код`")
+        self.assertTrue(rendered.startswith("*жирный*"))
+        self.assertIn("_курсив_", rendered)
+        self.assertIn("`код`", rendered)
+
+    def test_link_token(self):
+        rendered = botmod.render("[Тест](tg://user?id=42)")
+        self.assertEqual(rendered, "[Тест](tg://user?id=42)")
+
+    def test_user_text_cannot_inject_markup(self):
+        payload = "**b** __i__ `c` [l](http://x)"
+        rendered = botmod.render(botmod.esc(payload))
+        self.assertNotIn("*b*", rendered)
+        self.assertIn(r"\*\*b\*\*", rendered)
+        self.assertIn(r"\[l\]", rendered)
+        self.assertEqual(plain(rendered), payload)
+
+    def test_premium_emoji_tokens(self):
+        original = botmod.cfg.PREMIUM_EMOJI
+        try:
+            botmod.cfg.PREMIUM_EMOJI = {}
+            self.assertEqual(botmod.render(":crown: готово"), "👑 готово")
+            botmod.cfg.PREMIUM_EMOJI = {"crown": "5368324170671202286"}
+            rendered = botmod.render(":crown: готово")
+            self.assertIn("![👑](tg://emoji?id=5368324170671202286)", rendered)
+            # при откате премиум-эмодзи заменяются обычными
+            self.assertEqual(botmod.strip_premium(":crown: готово"), "👑 готово")
+        finally:
+            botmod.cfg.PREMIUM_EMOJI = original
+
+    def test_unknown_emoji_token_disappears(self):
+        self.assertNotIn(":", botmod.render("текст :unknown_key: текст"))
+
+    def test_main_menu_uses_renderable_tokens(self):
+        text = botmod.main_menu_text(1)
+        self.assertIn(":bot:", text)
+        rendered = botmod.render(text)
+        self.assertNotIn(":bot:", rendered)
+        self.assertIn("🏛", rendered)
+
+
+class PremiumFallbackTests(unittest.TestCase):
+    def test_message_falls_back_without_custom_emoji(self):
+        from unittest import mock
+        from telebot.apihelper import ApiTelegramException
+
+        sent = []
+
+        def fake_send(chat_id, text, **kwargs):
+            sent.append(text)
+            if "tg://emoji" in text:
+                raise ApiTelegramException(
+                    "sendMessage", "https://api.telegram.org",
+                    {"ok": False, "error_code": 400,
+                     "description": "Bad Request: can't parse entities: custom emoji"},
+                )
+            return "ok"
+
+        original = botmod.cfg.PREMIUM_EMOJI
+        botmod.cfg.PREMIUM_EMOJI = {"crown": "5368324170671202286"}
+        try:
+            with mock.patch.object(botmod.bot, "send_message", fake_send):
+                result = botmod.send_msg(1, ":crown: привет")
+        finally:
+            botmod.cfg.PREMIUM_EMOJI = original
+
+        self.assertEqual(result, "ok")
+        self.assertEqual(len(sent), 2)                    # премиум, затем откат
+        self.assertIn("tg://emoji", sent[0])
+        self.assertNotIn("tg://emoji", sent[1])
+        self.assertIn("👑", sent[1])
+
+    def test_other_errors_are_not_swallowed(self):
+        from unittest import mock
+        from telebot.apihelper import ApiTelegramException
+
+        def fake_send(chat_id, text, **kwargs):
+            raise ApiTelegramException(
+                "sendMessage", "https://api.telegram.org",
+                {"ok": False, "error_code": 400,
+                 "description": "Bad Request: message is too long"},
+            )
+
+        with mock.patch.object(botmod.bot, "send_message", fake_send):
+            with self.assertRaises(ApiTelegramException):
+                botmod.send_msg(1, "текст")
 
 
 class ValidationTests(unittest.TestCase):

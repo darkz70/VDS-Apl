@@ -1,5 +1,11 @@
 """Официальный Telegram-бот заявок VDS-Apl.
 
+Сообщения отправляются в parse_mode=MarkdownV2: в исходниках используется
+мини-разметка (**жирный**, __курсив__, `код`, [текст](ссылка), :emoji:),
+которую render() превращает в MarkdownV2 с корректным экранированием.
+Токены :ключ: рендерятся премиум-эмодзи, если для ключа задан ID в
+PREMIUM_EMOJI; иначе подставляется обычный символ из EMOJI_FALLBACK.
+
 Направления: Контент мейкер (VoidSMP и/или Майнкилд), Хелпер,
 Редактор Вики (Fandom). Заявки уходят ТОЛЬКО администраторам из config.ADMIN_IDS.
 
@@ -7,7 +13,6 @@
 """
 from __future__ import annotations
 
-import html
 import logging
 import math
 import re
@@ -33,7 +38,7 @@ log = logging.getLogger("vds-apl")
 _PLACEHOLDER_TOKEN = "123456789:" + "A" * 35
 bot = telebot.TeleBot(
     cfg.BOT_TOKEN or _PLACEHOLDER_TOKEN,
-    parse_mode="HTML",
+    parse_mode="MarkdownV2",
     skip_pending=True,
     num_threads=4,
 )
@@ -50,9 +55,99 @@ _state_lock = threading.RLock()
 # =========================================================================
 # Утилиты
 # =========================================================================
+_MD_SPECIALS = set("_*[]()~`>#+-=|{}.!\\")
+
+
 def esc(value) -> str:
-    """Экранирование пользовательского текста для parse_mode=HTML."""
-    return html.escape(str(value if value is not None else ""), quote=False)
+    """Экранирование любого текста для parse_mode=MarkdownV2."""
+    text = str(value if value is not None else "")
+    return "".join("\\" + ch if ch in _MD_SPECIALS else ch for ch in text)
+
+
+def _escape_plain(chunk: str) -> str:
+    """Экранирует «обычный» кусок, не трогая уже готовые \\-последовательности."""
+    out, idx = [], 0
+    while idx < len(chunk):
+        ch = chunk[idx]
+        if ch == "\\" and idx + 1 < len(chunk):
+            out.append(chunk[idx:idx + 2])
+            idx += 2
+            continue
+        out.append("\\" + ch if ch in _MD_SPECIALS else ch)
+        idx += 1
+    return "".join(out)
+
+
+# Простые нежадные шаблоны: экранированные символы (\*, \_) никогда не дают
+# двойных ** или __, поэтому пользовательский текст не может открыть разметку.
+_TOKEN_RE = re.compile(
+    r"\*\*(?P<bold>.+?)\*\*"          # **жирный**
+    r"|__(?P<italic>.+?)__"            # __курсив__
+    r"|`(?P<code>[^`\\\n]+)`"          # `код` (без \ — экранированный ` не станет кодом)
+    r"|\[(?P<label>.+?)\]\((?P<url>[^)\s]+)\)"  # [текст](ссылка)
+    r"|:(?P<emoji>[a-z_]+):",          # :crown: — премиум-эмодзи
+    re.DOTALL,
+)
+
+
+def render(text: str, premium: bool = True) -> str:
+    """Мини-Markdown -> MarkdownV2: **b**, __i__, `code`, [t](url), :emoji:."""
+    text = str(text or "")
+    out, pos = [], 0
+    for match in _TOKEN_RE.finditer(text):
+        out.append(_escape_plain(text[pos:match.start()]))
+        bold = match.group("bold")
+        italic = match.group("italic")
+        code = match.group("code")
+        label = match.group("label")
+        url = match.group("url")
+        emoji = match.group("emoji")
+        if bold is not None:
+            out.append("*" + bold + "*")
+        elif italic is not None:
+            out.append("_" + italic + "_")
+        elif code is not None:
+            out.append("`" + code.replace("\\", "\\\\").replace("`", "\\`") + "`")
+        elif label is not None:
+            safe_url = url.replace("\\", "\\\\").replace(")", "\\)")
+            out.append("[" + label + "](" + safe_url + ")")
+        else:
+            fallback = cfg.EMOJI_FALLBACK.get(emoji, "")
+            emoji_id = cfg.PREMIUM_EMOJI.get(emoji)
+            if emoji_id and premium:
+                out.append(f"![{fallback}](tg://emoji?id={emoji_id})")
+            else:
+                out.append(_escape_plain(fallback))
+        pos = match.end()
+    out.append(_escape_plain(text[pos:]))
+    return "".join(out)
+
+
+_PREMIUM_TAG_RE = re.compile(r"!\[([^\]]*)\]\(tg://emoji\?id=\d+\)")
+
+
+def strip_premium(text: str) -> str:
+    """Убирает кастомные эмодзи, если Telegram их отклонил (нет Premium)."""
+    return _PREMIUM_TAG_RE.sub(lambda m: m.group(1), render(text, premium=False))
+
+
+def _send_rendered(func, args: tuple, text: str, kwargs: dict):
+    """Отправка с откатом на обычные эмодзи, если премиум-эмодзи не приняты."""
+    try:
+        return func(*args, render(text), **kwargs)
+    except telebot.apihelper.ApiTelegramException as exc:
+        if not cfg.PREMIUM_EMOJI or "emoji" not in str(exc).lower():
+            raise
+        log.warning("Премиум-эмодзи отклонены Telegram, отправляю обычные: %s", exc)
+        return func(*args, strip_premium(text), **kwargs)
+
+
+def send_msg(chat_id: int, text: str, **kwargs):
+    return _send_rendered(bot.send_message, (chat_id,), text, kwargs)
+
+
+def edit_msg(text: str, **kwargs):
+    return _send_rendered(bot.edit_message_text, (), text, kwargs)
 
 
 def _tz():
@@ -157,11 +252,11 @@ def link_error(role_key: str, question_index: int, text: str) -> str | None:
     ):
         return None
     return (
-        "🔗 <b>Нужна ссылка на канал: только YouTube или Twitch</b>.\n\n"
+        "🔗 **Нужна ссылка на канал: только YouTube или Twitch**.\n\n"
         "Например:\n"
-        "<code>https://youtube.com/@ваш_канал</code>\n"
-        "<code>https://youtu.be/...</code>\n"
-        "<code>https://twitch.tv/ваш_канал</code>\n\n"
+        "`https://youtube.com/@ваш_канал`\n"
+        "`https://youtu.be/...`\n"
+        "`https://twitch.tv/ваш_канал`\n\n"
         "Ссылки на Telegram, VK, TikTok и другие площадки не принимаются. "
         "Отправьте ответ ещё раз."
     )
@@ -202,7 +297,7 @@ def cooldown_text(left: int) -> str:
     minutes = max(1, math.ceil(left / 60))
     until = (datetime.now(_tz()) + timedelta(seconds=left)).strftime("%H:%M %Z")
     return (
-        "⏳ <b>Отправлять заявки можно не чаще одного раза в час.</b>\n\n"
+        "⏳ **Отправлять заявки можно не чаще одного раза в час.**\n\n"
         f"До следующей заявки осталось ≈{minutes} мин. "
         f"(можно после {esc(until)}).\n\n"
         "Это защита от спама. 📂 /my — статус предыдущей заявки."
@@ -312,7 +407,7 @@ def _edit_or_send(chat_id: int, message_id: int | None, text: str, kb) -> int:
     """Одно «живое» сообщение-меню на пользователя."""
     if message_id:
         try:
-            bot.edit_message_text(
+            edit_msg(
                 text,
                 chat_id=chat_id,
                 message_id=message_id,
@@ -324,7 +419,7 @@ def _edit_or_send(chat_id: int, message_id: int | None, text: str, kb) -> int:
             if "message is not modified" in str(exc).lower():
                 return message_id
             log.warning("Не удалось отредактировать сообщение %s: %s", message_id, exc)
-    msg = bot.send_message(chat_id, text, reply_markup=kb, disable_web_page_preview=True)
+    msg = send_msg(chat_id, text, reply_markup=kb, disable_web_page_preview=True)
     return msg.message_id
 
 
@@ -341,7 +436,7 @@ DIVIDER = "─" * 18
 
 
 def header(title: str, subtitle: str = "") -> str:
-    line = f"<b>{title}</b>\n{DIVIDER}"
+    line = f"**{title}**\n{DIVIDER}"
     return f"{line}\n{subtitle}" if subtitle else line
 
 
@@ -351,22 +446,22 @@ def main_menu_text(uid: int | None = None, draft: dict | None = None) -> str:
     if draft:
         draft_block = (
             f"{DIVIDER}\n"
-            "📝 <b>Незаконченная заявка</b>\n"
+            "📝 **Незаконченная заявка**\n"
             f"{draft_progress(draft)}\n"
             "Черновик сохранён — можно продолжить с того же вопроса.\n\n"
         )
     return (
-        f"🏛 <b>Официальный бот заявок</b>\n"
+        f":bot: **Официальный бот заявок**\n"
         f"{DIVIDER}\n"
-        f"<b>{esc(cfg.COMMUNITY_NAME)}</b> · набор в команду открыт\n\n"
-        "🎬 <b>Контент мейкер</b> — VoidSMP и/или Майнкилд\n"
-        "🛠 <b>Хелпер</b> — помощь игрокам и порядок на сервере\n"
-        "📚 <b>Редактор Вики (Fandom)</b> — статьи, лор и оформление\n"
+        f"**{esc(cfg.COMMUNITY_NAME)}** · набор в команду открыт\n\n"
+        "🎬 **Контент мейкер** — VoidSMP и/или Майнкилд\n"
+        "🛠 **Хелпер** — помощь игрокам и порядок на сервере\n"
+        "📚 **Редактор Вики (Fandom)** — статьи, лор и оформление\n"
         f"{DIVIDER}\n"
         + draft_block
         + "Заявку видят только два администратора, ответ придёт в этот чат.\n\n"
-        f"🎨 Тема: {cfg.STYLE_EMOJI.get(style, '🔵')} "
-        f"<b>{esc(cfg.BUTTON_STYLES.get(style, 'Синий'))}</b> · "
+        f":style: Тема: {cfg.STYLE_EMOJI.get(style, '🔵')} "
+        f"**{esc(cfg.BUTTON_STYLES.get(style, 'Синий'))}** · "
         "меняется в «Цвет кнопок»\n\n"
         "Нажмите «Подать заявку», чтобы начать."
     )
@@ -400,8 +495,8 @@ def show_roles(uid: int, st: dict) -> None:
         "",
     ]
     for number, role in zip(["1️⃣", "2️⃣", "3️⃣"], cfg.ROLES.values()):
-        lines += [f"{number} {esc(role['label'])}", f"     <i>{esc(role['about'])}</i>", ""]
-    lines.append("<i>Один человек может подать заявку только в одно направление за раз.</i>")
+        lines += [f"{number} {esc(role['label'])}", f"     __{esc(role['about'])}__", ""]
+    lines.append("__Один человек может подать заявку только в одно направление за раз.__")
     kb = markup([
         [("🎬 Контент мейкер", f"role:{cfg.CONTENT_MAKER}")],
         [("🛠 Хелпер", f"role:{cfg.HELPER}")],
@@ -412,16 +507,16 @@ def show_roles(uid: int, st: dict) -> None:
 
 
 def show_projects(uid: int, st: dict, selected: list[str]) -> None:
-    chosen = project_labels(selected) if selected else "<i>пока ничего</i>"
+    chosen = project_labels(selected) if selected else "__пока ничего__"
     text = "\n".join([
         header("🎬 Контент мейкер", "Шаг 1 из 2 · выберите проекты"),
         "",
         "Отметьте проект(ы), для которых хотите создавать контент:",
         "VoidSMP и Майнкилд можно выбрать вместе — нажмите обе кнопки.",
         "",
-        f"<b>Выбрано:</b> {chosen}",
+        f"**Выбрано:** {chosen}",
         "",
-        "<i>Нажатие переключает проект, «Продолжить» открывает анкету.</i>",
+        "__Нажатие переключает проект, «Продолжить» открывает анкету.__",
     ])
     rows = []
     for key, label in cfg.PROJECTS.items():
@@ -445,23 +540,23 @@ def show_style(uid: int, st: dict, saved: str | None = None) -> None:
         "Telegram разрешает ботам три цвета кнопок. Нажмите на нужный — "
         "интерфейс сразу перекрасится, а выбор сохранится.",
         "",
-        "🔵 <b>Синий</b> — классический, как у большинства ботов",
-        "🟢 <b>Зелёный</b> — спокойный и дружелюбный",
-        "🔴 <b>Красный</b> — яркий и строгий",
+        "🔵 **Синий** — классический, как у большинства ботов",
+        "🟢 **Зелёный** — спокойный и дружелюбный",
+        "🔴 **Красный** — яркий и строгий",
         "",
-        f"<b>Сейчас:</b> {cfg.STYLE_EMOJI[current]} "
+        f"**Сейчас:** {cfg.STYLE_EMOJI[current]} "
         f"{esc(cfg.BUTTON_STYLES[current])}",
     ]
     if saved:
         lines += [
             "",
             f"✅ Выбран {cfg.STYLE_EMOJI[saved]} "
-            f"<b>{esc(cfg.BUTTON_STYLES[saved])}</b> — меню и анкета уже в этом цвете.",
+            f"**{esc(cfg.BUTTON_STYLES[saved])}** — меню и анкета уже в этом цвете.",
         ]
     lines += [
         "",
-        "<i>Цвета видны в Telegram, обновлённом после 9 февраля 2026. "
-        "В старых версиях кнопки останутся обычными — на работу бота это не влияет.</i>",
+        "__Цвета видны в Telegram, обновлённом после 9 февраля 2026. "
+        "В старых версиях кнопки останутся обычными — на работу бота это не влияет.__",
     ]
     rows = []
     for key, label in cfg.BUTTON_STYLES.items():
@@ -478,25 +573,27 @@ def show_help(uid: int, st: dict) -> None:
         header("❓ Как подать заявку", "Четыре простых шага"),
         "",
         "1️⃣ «Подать заявку» → выберите направление.",
-        "2️⃣ Для <b>Контент мейкера</b> отметьте VoidSMP и/или Майнкилд (можно оба).",
+        "2️⃣ Для **Контент мейкера** отметьте VoidSMP и/или Майнкилд (можно оба).",
         "3️⃣ Ответьте на вопросы анкеты текстовыми сообщениями.",
         "4️⃣ Проверьте ответы и нажмите «Отправить».",
         "",
         f"{DIVIDER}",
-        "🔗 В вопросе про канал нужна ссылка только на <b>YouTube или Twitch</b>.",
-        "⏳ Отправлять заявки можно <b>не чаще раза в час</b> — защита от спама.",
+        "🔗 В вопросе про канал нужна ссылка только на **YouTube или Twitch**.",
+        "⏳ Отправлять заявки можно **не чаще раза в час** — защита от спама.",
         "🎨 «Цвет кнопок» — три цвета на выбор, выбор запоминается.",
         "💾 Черновик анкеты сохраняется: можно закрыть чат и продолжить позже.",
         "✏️ На проверке любой ответ можно исправить кнопкой «✏️ N».",
         "",
-        "<b>Команды</b>",
+        "**Команды**",
         "/start — главное меню",
         "/my — мои заявки и их статусы",
         "/style — цвет кнопок",
         "/cancel — отменить заполнение",
         "/help — эта справка",
         "",
-        "<i>Пока заявка на рассмотрении, подать вторую нельзя.</i>",
+        "__Пока заявка на рассмотрении, подать вторую нельзя.__",
+        "",
+        "**Для администраторов:** /apps — последние заявки, /getemoji — ID премиум-эмодзи.",
     ])
     show_screen(uid, st, text, markup([[("◀️ В меню", "menu:main")]], uid), "menu")
 
@@ -507,13 +604,13 @@ def show_about(uid: int, st: dict) -> None:
         "",
         "Это официальный бот для набора в команду. Мы ищем:",
         "",
-        "🎬 <b>Контент мейкеров</b> — видео, стримы и посты по VoidSMP и Майнкилд "
+        "🎬 **Контент мейкеров** — видео, стримы и посты по VoidSMP и Майнкилд "
         "(можно выбрать оба проекта).",
-        "🛠 <b>Хелперов</b> — помощь игрокам, ответы на вопросы, порядок на сервере.",
-        "📚 <b>Редакторов Вики</b> — ведение Fandom-вики: лор, персонажи, события, "
+        "🛠 **Хелперов** — помощь игрокам, ответы на вопросы, порядок на сервере.",
+        "📚 **Редакторов Вики** — ведение Fandom-вики: лор, персонажи, события, "
         "оформление.",
         "",
-        "<i>Анкета не публикуется: её видят только два администратора.</i>",
+        "__Анкета не публикуется: её видят только два администратора.__",
     ])
     show_screen(uid, st, text, markup([[("◀️ В меню", "menu:main")]], uid), "menu")
 
@@ -540,7 +637,7 @@ def show_my(uid: int, st: dict) -> None:
         if left:
             lines += ["", f"⏳ Следующую заявку можно отправить примерно через "
                           f"{max(1, math.ceil(left / 60))} мин."]
-        lines += ["", "<i>Решение по заявке приходит в этот чат автоматически.</i>"]
+        lines += ["", "__Решение по заявке приходит в этот чат автоматически.__"]
         text = "\n".join(lines)
     show_screen(uid, st, text, markup([
         [("📝 Подать заявку", "menu:apply", "success")],
@@ -604,23 +701,23 @@ def show_question(uid: int, st: dict) -> None:
                f"Шаг 2 из 2 · вопрос {idx + 1} из {total}"),
     ]
     if st.get("projects"):
-        lines.append(f"<b>Проекты:</b> {project_labels(st['projects'])}")
+        lines.append(f"**Проекты:** {project_labels(st['projects'])}")
     lines += [
         "",
-        f"{progress_bar(idx + 1, total)} <b>Вопрос {idx + 1} из {total}</b> · {percent}%",
+        f"{progress_bar(idx + 1, total)} **Вопрос {idx + 1} из {total}** · {percent}%",
         f"{DIVIDER}",
-        f"<b>{esc(question)}</b>",
+        f"**{esc(question)}**",
     ]
     hint = (cfg.HINTS.get(st["role"]) or {}).get(idx)
     if hint:
-        lines += ["", f"💡 <i>{esc(hint)}</i>"]
+        lines += ["", f"💡 __{esc(hint)}__"]
     previous = st["answers"][idx]
     if previous:
-        lines += ["", f"<i>Сейчас записано:</i> {esc(previous[:200])}"]
+        lines += ["", f"__Сейчас записано:__ {esc(previous[:200])}"]
     lines += [
         "",
-        f"<i>Пришлите ответ одним сообщением (до {cfg.MAX_ANSWER_LEN} символов). "
-        "Черновик сохраняется автоматически, /cancel — отменить.</i>",
+        f"__Пришлите ответ одним сообщением (до {cfg.MAX_ANSWER_LEN} символов). "
+        "Черновик сохраняется автоматически, /cancel — отменить.__",
     ]
     if st.get("edit"):
         first = ("◀️ К проверке", "form:preview", None)
@@ -634,14 +731,14 @@ def show_question(uid: int, st: dict) -> None:
 
 def summary(st: dict) -> str:
     role = cfg.ROLES[st["role"]]
-    lines = [f"<b>Направление:</b> {esc(role['label'])}"]
+    lines = [f"**Направление:** {esc(role['label'])}"]
     if st.get("projects"):
-        lines.append(f"<b>Проекты:</b> {project_labels(st['projects'])}")
+        lines.append(f"**Проекты:** {project_labels(st['projects'])}")
     lines += ["", DIVIDER, ""]
     for idx, question in enumerate(role["questions"]):
         answer = st["answers"][idx] or "—"
         lines += [
-            f"{idx + 1}. <b>{esc(question)}</b>",
+            f"{idx + 1}. **{esc(question)}**",
             f"     {esc(answer)}",
             "",
         ]
@@ -672,8 +769,8 @@ def show_preview(uid: int, st: dict) -> None:
         "",
         summary(st),
         "",
-        "<i>Нажмите «✏️ N», чтобы изменить конкретный ответ. "
-        "Заявку увидят только администраторы.</i>",
+        "__Нажмите «✏️ N», чтобы изменить конкретный ответ. "
+        "Заявку увидят только администраторы.__",
     ])
     kb = markup(
         [[("📨 Отправить заявку", "form:submit", "success")]]
@@ -690,10 +787,10 @@ def show_preview(uid: int, st: dict) -> None:
 def handle_form_answer(message, st: dict, text: str) -> None:
     uid = message.from_user.id
     if len(text) < cfg.MIN_ANSWER_LEN:
-        bot.send_message(uid, "Ответ слишком короткий — напишите чуть подробнее 🙂")
+        send_msg(uid, "Ответ слишком короткий — напишите чуть подробнее 🙂")
         return
     if len(text) > cfg.MAX_ANSWER_LEN:
-        bot.send_message(
+        send_msg(
             uid,
             f"Слишком длинный ответ. Сократите до {cfg.MAX_ANSWER_LEN} символов "
             "и отправьте ещё раз.",
@@ -701,7 +798,7 @@ def handle_form_answer(message, st: dict, text: str) -> None:
         return
     link_problem = link_error(st["role"], st["step"], text)
     if link_problem:
-        bot.send_message(uid, link_problem)
+        send_msg(uid, link_problem)
         return
     total = len(cfg.ROLES[st["role"]]["questions"])
     st["answers"][st["step"]] = text
@@ -753,8 +850,8 @@ def submit_application(uid: int, st: dict) -> None:
     text = "\n".join([
         header(f"✅ Заявка {number} отправлена!", "Спасибо, что хотите в команду"),
         "",
-        f"<b>Направление:</b> {esc(role['label'])}",
-        *([f"<b>Проекты:</b> {project_labels(app['projects'])}"] if app["projects"] else []),
+        f"**Направление:** {esc(role['label'])}",
+        *([f"**Проекты:** {project_labels(app['projects'])}"] if app["projects"] else []),
         "",
         "Заявку рассматривают два администратора. Как только будет решение, "
         "бот напишет сюда.",
@@ -781,28 +878,27 @@ def format_application(app: dict) -> str:
     username = f" @{esc(app['username'])}" if app.get("username") else ""
     answers = app.get("answers") or []
     lines = [
-        f"🆕 <b>Заявка №{app['id']:04d}</b> · {esc(role['label'])}",
+        f"🆕 **Заявка №{app['id']:04d}** · {esc(role['label'])}",
         DIVIDER,
-        f"👤 <a href=\"tg://user?id={app['user_id']}\">"
-        f"{esc(app.get('full_name'))}</a>{username}",
-        f"🆔 <code>{app['user_id']}</code>",
+        f"👤 [{esc(app.get('full_name'))}](tg://user?id={app['user_id']}){username}",
+        f"🆔 `{app['user_id']}`",
         f"🕓 {esc(fmt_dt(app.get('created_at')))}",
     ]
     if app.get("projects"):
-        lines.append(f"🎬 <b>Проекты:</b> {project_labels(app['projects'])}")
-    lines += ["", f"<b>Анкета</b> · {len(answers)} вопросов", ""]
+        lines.append(f"🎬 **Проекты:** {project_labels(app['projects'])}")
+    lines += ["", f"**Анкета** · вопросов: {len(answers)}", ""]
     for idx, item in enumerate(answers, 1):
         answer = str(item.get("a", "")) or "—"
         if len(answer) > cfg.CARD_ANSWER_LIMIT:
             answer = answer[: cfg.CARD_ANSWER_LIMIT] + "…"
-        lines += [f"<b>{idx}. {esc(item.get('q', ''))}</b>", esc(answer), ""]
+        lines += [f"**{idx}. {esc(item.get('q', ''))}**", esc(answer), ""]
     status = cfg.STATUS_LABELS.get(app.get("status"), app.get("status", ""))
-    lines += [DIVIDER, f"<b>Статус:</b> {esc(status)}"]
+    lines += [DIVIDER, f"**Статус:** {esc(status)}"]
     if app.get("decided_at"):
         who = app.get("decided_by_name") or app.get("decided_by") or "администратор"
-        lines.append(f"<b>Решение:</b> {esc(who)} · {esc(fmt_dt(app['decided_at']))}")
+        lines.append(f"**Решение:** {esc(who)} · {esc(fmt_dt(app['decided_at']))}")
     if app.get("reason"):
-        lines.append(f"<b>Причина отказа:</b> {esc(app['reason'])}")
+        lines.append(f"**Причина отказа:** {esc(app['reason'])}")
     return "\n".join(lines).strip()
 
 
@@ -821,7 +917,7 @@ def notify_admins(app: dict) -> None:
     kb = admin_keyboard(app["id"])
     for admin_id in cfg.ADMIN_IDS:
         try:
-            msg = bot.send_message(
+            msg = send_msg(
                 admin_id, text, reply_markup=kb, disable_web_page_preview=True
             )
             store.record_admin_message(app["id"], admin_id, msg.message_id)
@@ -836,22 +932,25 @@ def user_decision_text(app: dict) -> str:
     number = f"№{app['id']:04d}"
     role = cfg.ROLES.get(app["role"], {"label": app["role"]})
     head = (
-        f"Направление: {esc(role['label'])}\n"
-        + (f"Проекты: {project_labels(app['projects'])}\n" if app.get("projects") else "")
+        f"Направление: {esc(role['label'])}"
+        + (f"\nПроекты: {project_labels(app['projects'])}" if app.get("projects") else "")
     )
     if app["status"] == "approved":
-        return (
-            f"✅ <b>Заявка {number} одобрена!</b>\n\n" + head +
-            "\nПоздравляем! Администрация свяжется с вами в ближайшее время "
+        return "\n".join([
+            f"✅ **Заявка {number} одобрена!**",
+            DIVIDER,
+            head,
+            "",
+            "Поздравляем! Администрация свяжется с вами в ближайшее время "
             "для дальнейших шагов. Спасибо, что хотите быть частью "
-            + esc(cfg.COMMUNITY_NAME) + "!"
-        )
+            + esc(cfg.COMMUNITY_NAME) + "!",
+        ])
     reason = app.get("reason") or ""
-    tail = f"\n\n<b>Причина:</b> {esc(reason)}" if reason else ""
-    return (
-        f"❌ <b>Заявка {number} отклонена</b>\n\n" + head + tail +
-        "\n\nВы можете подать новую заявку позже: /start"
-    )
+    lines = [f"❌ **Заявка {number} отклонена**", DIVIDER, head]
+    if reason:
+        lines += ["", f"**Причина:** {esc(reason)}"]
+    lines += ["", "Вы можете подать новую заявку позже: /start"]
+    return "\n".join(lines)
 
 
 def finalize(app_id: int, status: str, admin_id: int, admin_name: str,
@@ -870,7 +969,7 @@ def finalize(app_id: int, status: str, admin_id: int, admin_name: str,
     if not app:
         return None
     try:
-        bot.send_message(
+        send_msg(
             app["user_id"], user_decision_text(app), disable_web_page_preview=True
         )
     except Exception:  # noqa: BLE001 — заявитель мог заблокировать бота
@@ -878,7 +977,7 @@ def finalize(app_id: int, status: str, admin_id: int, admin_name: str,
     card = format_application(app)
     for admin_key, message_id in app.get("admin_messages", {}).items():
         try:
-            bot.edit_message_text(
+            edit_msg(
                 card,
                 chat_id=int(admin_key),
                 message_id=int(message_id),
@@ -905,7 +1004,7 @@ def handle_admin_callback(call, data: str) -> None:
         clear_admin_state(uid)
         if st and st.get("message_id"):
             try:
-                bot.edit_message_text(
+                edit_msg(
                     "❌ Действие отменено.", chat_id=uid,
                     message_id=st["message_id"],
                     reply_markup=types.InlineKeyboardMarkup(),
@@ -937,11 +1036,11 @@ def handle_admin_callback(call, data: str) -> None:
 
     if action == "reject":
         prompt = (
-            f"✍️ <b>Причина отказа по заявке №{app_id:04d}</b>\n\n"
+            f"✍️ **Причина отказа по заявке №{app_id:04d}**\n\n"
             "Напишите одним сообщением, что передать заявителю, "
             "или нажмите «Без причины»."
         )
-        msg = bot.send_message(uid, prompt, reply_markup=markup([
+        msg = send_msg(uid, prompt, reply_markup=markup([
             [("Без причины", f"dec:skipreason:{app_id}", "danger")],
             [("Отмена", "dec:canceladmin", None)],
         ]))
@@ -961,10 +1060,10 @@ def handle_admin_callback(call, data: str) -> None:
 
     if action == "reply":
         prompt = (
-            f"💬 <b>Сообщение заявителю по заявке №{app_id:04d}</b>\n\n"
+            f"💬 **Сообщение заявителю по заявке №{app_id:04d}**\n\n"
             "Напишите текст одним сообщением — бот перешлёт его в личку заявителя."
         )
-        msg = bot.send_message(uid, prompt, reply_markup=markup([
+        msg = send_msg(uid, prompt, reply_markup=markup([
             [("Отмена", "dec:canceladmin", "danger")],
         ]))
         set_admin_state(uid, {"flow": "admin_reply", "app_id": app_id,
@@ -979,7 +1078,7 @@ def close_admin_prompt(uid: int, st: dict, text: str) -> None:
     """Убираем кнопки у служебного сообщения администратора."""
     if st.get("message_id"):
         try:
-            bot.edit_message_text(
+            edit_msg(
                 text, chat_id=uid, message_id=st["message_id"],
                 reply_markup=types.InlineKeyboardMarkup(),
             )
@@ -994,11 +1093,11 @@ def handle_admin_text(message, text: str) -> None:
     app = store.get(app_id)
     if not app:
         clear_admin_state(uid)
-        bot.send_message(uid, "Заявка не найдена.")
+        send_msg(uid, "Заявка не найдена.")
         return
     if app["status"] != "pending":
         clear_admin_state(uid)
-        bot.send_message(uid, "Заявка уже обработана другим администратором.")
+        send_msg(uid, "Заявка уже обработана другим администратором.")
         return
     name = user_info(message.from_user)["full_name"]
     if st["flow"] == "reject_reason":
@@ -1008,12 +1107,12 @@ def handle_admin_text(message, text: str) -> None:
     elif st["flow"] == "admin_reply":
         clear_admin_state(uid)
         body = (
-            f"💬 <b>Сообщение от администрации</b> (заявка №{app_id:04d})\n\n"
+            f"💬 **Сообщение от администрации** (заявка №{app_id:04d})\n\n"
             + esc(text[:1500])
-            + "\n\n<i>Это служебное сообщение. Новая заявка — /start.</i>"
+            + "\n\n__Это служебное сообщение. Новая заявка — /start.__"
         )
         try:
-            bot.send_message(app["user_id"], body, disable_web_page_preview=True)
+            send_msg(app["user_id"], body, disable_web_page_preview=True)
             close_admin_prompt(uid, st, "✅ Сообщение доставлено заявителю.")
         except Exception:  # noqa: BLE001
             log.exception("Не удалось доставить сообщение заявителю %s", app["user_id"])
@@ -1029,7 +1128,7 @@ def handle_admin_text(message, text: str) -> None:
 def _private(message) -> bool:
     if message.chat.type == "private":
         return True
-    bot.send_message(message.chat.id, "ℹ️ Бот работает только в личных сообщениях.")
+    send_msg(message.chat.id, "ℹ️ Бот работает только в личных сообщениях.")
     return False
 
 
@@ -1040,7 +1139,7 @@ def cmd_start(message):
     uid = message.from_user.id
     clear_admin_state(uid)
     draft = drafts.get(uid)
-    msg = bot.send_message(
+    msg = send_msg(
         uid, main_menu_text(uid, draft), reply_markup=main_menu_kb(uid, draft),
         disable_web_page_preview=True,
     )
@@ -1060,7 +1159,7 @@ def cmd_cancel(message):
     clear_state(uid)
     clear_admin_state(uid)
     drafts.delete(uid)
-    msg = bot.send_message(
+    msg = send_msg(
         uid,
         "❌ Действие отменено. Черновик заявки удалён.\n\n" + main_menu_text(uid),
         reply_markup=main_menu_kb(uid),
@@ -1107,9 +1206,9 @@ def cmd_style(message):
 
 @bot.message_handler(commands=["id"])
 def cmd_id(message):
-    bot.send_message(
+    send_msg(
         message.chat.id,
-        f"🆔 Ваш Telegram ID: <code>{message.from_user.id}</code>",
+        f"🆔 Ваш Telegram ID: `{message.from_user.id}`",
     )
 
 
@@ -1117,21 +1216,63 @@ def cmd_id(message):
 def cmd_apps(message):
     uid = message.from_user.id
     if not is_admin(uid):
-        bot.send_message(message.chat.id, "⛔ Команда доступна только администраторам.")
+        send_msg(message.chat.id, "⛔ Команда доступна только администраторам.")
         return
     apps = store.recent(10)
     if not apps:
-        bot.send_message(message.chat.id, "📋 Заявок пока нет.")
+        send_msg(message.chat.id, "📋 Заявок пока нет.")
         return
-    lines = ["📋 <b>Последние заявки</b>", ""]
+    lines = ["📋 **Последние заявки**", ""]
     for app in apps:
         role = cfg.ROLES.get(app["role"], {}).get("label", app["role"])
         lines.append(
             f"№{app['id']:04d} · {esc(role)} · "
             f"{esc(cfg.STATUS_LABELS.get(app['status'], app['status']))} · "
-            f"<code>{app['user_id']}</code>"
+            f"`{app['user_id']}`"
         )
-    bot.send_message(message.chat.id, "\n".join(lines))
+    send_msg(message.chat.id, "\n".join(lines))
+
+
+@bot.message_handler(commands=["getemoji"])
+def cmd_getemoji(message):
+    uid = message.from_user.id
+    if not is_admin(uid):
+        send_msg(message.chat.id, "⛔ Команда доступна только администраторам.")
+        return
+    send_msg(
+        message.chat.id,
+        "🔎 **ID премиум-эмодзи**\n"
+        f"{DIVIDER}\n"
+        "Перешлите сюда сообщение с премиум-эмодзи — я покажу его "
+        "`custom_emoji_id`.\n\n"
+        "Дальше в панели Bothost добавьте переменную окружения, например:\n"
+        "`PREMIUM_EMOJI=crown=5368324170671202286,fire=5368324170671202287`\n\n"
+        "Ключи берутся из `EMOJI_FALLBACK` в `config.py` "
+        f"(`{', '.join(sorted(cfg.EMOJI_FALLBACK))}`).\n"
+        "Пока ID нет, вместо премиум-эмодзи показывается обычный символ.",
+    )
+
+
+@bot.message_handler(
+    content_types=["text"],
+    func=lambda m: any(e.type == "custom_emoji" for e in (m.entities or [])),
+)
+def on_custom_emoji(message):
+    """Админ присылает премиум-эмодзи — показываем его ID для настройки."""
+    if not is_admin(message.from_user.id):
+        return
+    ids = [
+        e.custom_emoji_id for e in (message.entities or [])
+        if e.type == "custom_emoji" and getattr(e, "custom_emoji_id", None)
+    ]
+    if not ids:
+        return
+    send_msg(
+        message.chat.id,
+        "🆔 **Найденные премиум-эмодзи**\n"
+        + "\n".join(f"• `{emoji_id}`" for emoji_id in ids)
+        + "\n\nСкопируйте ID в переменную `PREMIUM_EMOJI`.",
+    )
 
 
 @bot.callback_query_handler(func=lambda call: True)
@@ -1308,23 +1449,23 @@ def on_text(message):
 
     if is_admin(uid) and get_admin_state(uid):
         if text.startswith("/"):
-            bot.send_message(uid, "Неизвестная команда. /help — список команд.")
+            send_msg(uid, "Неизвестная команда. /help — список команд.")
             return
         handle_admin_text(message, text)
         return
 
     if text.startswith("/"):
-        bot.send_message(uid, "Неизвестная команда. /help — список команд, /start — меню.")
+        send_msg(uid, "Неизвестная команда. /help — список команд, /start — меню.")
         return
 
     st = get_state(uid)
     if not st:
-        bot.send_message(uid, "Нажмите /start, чтобы открыть главное меню.")
+        send_msg(uid, "Нажмите /start, чтобы открыть главное меню.")
         return
     if st.get("flow") == "form":
         handle_form_answer(message, st, text)
     else:
-        bot.send_message(
+        send_msg(
             uid, "Сейчас бот ждёт нажатия кнопки в меню. /start — главное меню."
         )
 
@@ -1335,7 +1476,7 @@ def on_text(message):
     func=lambda m: m.chat.type == "private",
 )
 def on_media(message):
-    bot.send_message(
+    send_msg(
         message.chat.id,
         "📝 Анкета принимает только текстовые ответы. Отправьте ответ сообщением "
         "или нажмите /cancel, чтобы прервать заполнение.",
