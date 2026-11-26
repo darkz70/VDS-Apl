@@ -1233,6 +1233,26 @@ def cmd_apps(message):
     send_msg(message.chat.id, "\n".join(lines))
 
 
+def _emoji_entities(message) -> list:
+    """Все custom_emoji-сущности сообщения: в тексте и в подписи к медиа."""
+    entities = list(message.entities or []) + list(
+        getattr(message, "caption_entities", None) or []
+    )
+    return [e for e in entities
+            if e.type == "custom_emoji" and getattr(e, "custom_emoji_id", None)]
+
+
+def _utf16_slice(text: str, offset: int, length: int) -> str:
+    """Telegram считает offsets в UTF-16, а Python — в символах."""
+    data = (text or "").encode("utf-16-le")
+    chunk = data[offset * 2:(offset + length) * 2]
+    return chunk.decode("utf-16-le", "ignore")
+
+
+def has_custom_emoji(message) -> bool:
+    return bool(_emoji_entities(message))
+
+
 @bot.message_handler(commands=["getemoji"])
 def cmd_getemoji(message):
     uid = message.from_user.id
@@ -1241,37 +1261,56 @@ def cmd_getemoji(message):
         return
     send_msg(
         message.chat.id,
-        "🔎 **ID премиум-эмодзи**\n"
-        f"{DIVIDER}\n"
-        "Перешлите сюда сообщение с премиум-эмодзи — я покажу его "
-        "`custom_emoji_id`.\n\n"
-        "Дальше в панели Bothost добавьте переменную окружения, например:\n"
-        "`PREMIUM_EMOJI=crown=5368324170671202286,fire=5368324170671202287`\n\n"
-        "Ключи берутся из `EMOJI_FALLBACK` в `config.py` "
-        f"(`{', '.join(sorted(cfg.EMOJI_FALLBACK))}`).\n"
-        "Пока ID нет, вместо премиум-эмодзи показывается обычный символ.",
+        "\n".join([
+            "🔎 **Как узнать ID премиум-эмодзи**",
+            DIVIDER,
+            "**1.** Откройте поле ввода и выберите премиум-эмодзи "
+            "(в наборе эмодзи это раздел Premium — нужна подписка Telegram Premium).",
+            "**2.** Отправьте его сюда обычным сообщением "
+            "или перешлите сюда любое сообщение с премиум-эмодзи.",
+            "**3.** Я отвечу списком `custom_emoji_id` — скопируйте нужный.",
+            "",
+            "**Как включить:** в панели Bothost добавьте переменную окружения, "
+            "например:",
+            "`PREMIUM_EMOJI=crown=5368324170671202286,fire=5368324170671202287`",
+            "",
+            f"Ключи берутся из `EMOJI_FALLBACK` в `config.py`: "
+            f"`{', '.join(sorted(cfg.EMOJI_FALLBACK))}`.",
+            "",
+            "__Пока ID не задан, вместо премиум-эмодзи показывается обычный "
+            "символ — бот работает как обычно.__",
+        ]),
     )
 
 
 @bot.message_handler(
-    content_types=["text"],
-    func=lambda m: any(e.type == "custom_emoji" for e in (m.entities or [])),
+    content_types=["text", "photo", "video", "document", "animation"],
+    func=has_custom_emoji,
 )
 def on_custom_emoji(message):
     """Админ присылает премиум-эмодзи — показываем его ID для настройки."""
     if not is_admin(message.from_user.id):
         return
-    ids = [
-        e.custom_emoji_id for e in (message.entities or [])
-        if e.type == "custom_emoji" and getattr(e, "custom_emoji_id", None)
-    ]
-    if not ids:
-        return
+    entities = _emoji_entities(message)
+    source = message.text or message.caption or ""
+    lines, seen = [], set()
+    for entity in entities:
+        emoji_id = entity.custom_emoji_id
+        if emoji_id in seen:
+            continue
+        seen.add(emoji_id)
+        glyph = _utf16_slice(source, entity.offset, entity.length) or "🙂"
+        lines.append(f"• {esc(glyph)} → `{emoji_id}`")
     send_msg(
         message.chat.id,
-        "🆔 **Найденные премиум-эмодзи**\n"
-        + "\n".join(f"• `{emoji_id}`" for emoji_id in ids)
-        + "\n\nСкопируйте ID в переменную `PREMIUM_EMOJI`.",
+        "\n".join([
+            "🆔 **Найденные премиум-эмодзи**",
+            DIVIDER,
+            *lines,
+            "",
+            "Вставьте в переменную окружения, например:",
+            f"`PREMIUM_EMOJI=link={next(iter(seen))}`",
+        ]),
     )
 
 

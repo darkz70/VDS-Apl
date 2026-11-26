@@ -793,6 +793,31 @@ class BotFlowTests(unittest.TestCase):
         self.assertIn("5368324170671202286", self.last_text(admin))
         self.assertIn("PREMIUM_EMOJI", self.last_text(admin))
 
+    def test_premium_emoji_in_photo_caption(self):
+        admin = cfg.ADMIN_IDS[1]
+        update = _custom_emoji_update(admin, "5368324170671202287")
+        message = update["message"]
+        message["caption"] = message.pop("text")
+        message["caption_entities"] = message.pop("entities")
+        message["photo"] = [{"file_id": "f", "file_unique_id": "u",
+                             "width": 90, "height": 90}]
+        self.push(update)
+        self.assertIn("5368324170671202287", self.last_text(admin))
+
+    def test_non_admin_does_not_get_emoji_ids(self):
+        self.push(_custom_emoji_update(1800, "5368324170671202286"))
+        self.assertNotIn("5368324170671202286", " ".join(
+            c["params"].get("text", "") for c in self.api.calls
+        ))
+
+    def test_getemoji_help_explains_steps(self):
+        admin = cfg.ADMIN_IDS[0]
+        self.say(admin, "/getemoji")
+        text = self.last_plain(admin)
+        self.assertIn("Как узнать ID", text)
+        self.assertIn("PREMIUM_EMOJI=", text)
+        self.assertIn("Premium", text)
+
     def test_admin_card_has_sections(self):
         self.submit_helper(1640)
         card = self.card_calls()[0]["params"]["text"]
