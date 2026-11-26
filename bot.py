@@ -755,7 +755,6 @@ def show_help(uid: int, st: dict) -> None:
         "**Команды**",
         "/start — главное меню",
         "/my — мои заявки и их статусы",
-        "/style — цвет кнопок",
         "/cancel — отменить заполнение",
         "/help — эта справка",
         "",
@@ -1389,15 +1388,6 @@ def cmd_diag(message):
     )
 
 
-@bot.message_handler(commands=["style", "color", "theme"])
-def cmd_style(message):
-    if not _private(message):
-        return
-    uid = message.from_user.id
-    st = get_state(uid) or {"user": user_info(message.from_user)}
-    show_style(uid, st)
-
-
 @bot.message_handler(commands=["id"])
 def cmd_id(message):
     send_msg(
@@ -1737,7 +1727,6 @@ def main() -> None:
         bot.set_my_commands([
             types.BotCommand("start", "Главное меню и подача заявки"),
             types.BotCommand("my", "Мои заявки и их статусы"),
-            types.BotCommand("style", "Цвет кнопок: синий, зелёный, красный"),
             types.BotCommand("help", "Как подать заявку"),
             types.BotCommand("about", "О проектах и ролях"),
             types.BotCommand("cancel", "Отменить заполнение анкеты"),

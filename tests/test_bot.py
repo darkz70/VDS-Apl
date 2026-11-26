@@ -818,6 +818,16 @@ class BotFlowTests(unittest.TestCase):
         self.assertIn("PREMIUM_EMOJI=", text)
         self.assertIn("Premium", text)
 
+    def test_style_command_removed_but_button_works(self):
+        uid = 1720
+        self.say(uid, "/start")
+        menu_id = self.last_msg_id(uid)
+        self.say(uid, "/style")
+        self.assertIn("Неизвестная команда", self.last_plain(uid))
+        # Выбор цвета остался кнопкой в главном меню
+        self.click(uid, "menu:style", mid=menu_id)
+        self.assertIn("Цвет кнопок", self.last_plain(uid))
+
     def test_diag_for_admin_and_denied_for_others(self):
         admin = cfg.ADMIN_IDS[0]
         self.say(admin, "/diag")
