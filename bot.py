@@ -1363,6 +1363,37 @@ def cmd_diag(message):
     )
 
 
+@bot.message_handler(commands=["colortest"])
+def cmd_colortest(message):
+    """Проверка: различает ли клиент цвета кнопок (Bot API 9.4)."""
+    if not is_admin(message.from_user.id):
+        send_msg(message.chat.id, "⛔ Команда доступна только администраторам.")
+        return
+    kb = markup([
+        [("🔵 Синяя", "color:primary", "primary"),
+         ("🟢 Зелёная", "color:success", "success"),
+         ("🔴 Красная", "color:danger", "danger")],
+    ])
+    send_msg(
+        message.chat.id,
+        "🎨 **Проверка цветных кнопок**\n"
+        f"{DIVIDER}"
+        "Бот отправил три кнопки с разными `style`.\n"
+        "Если все три серые — клиент Telegram не поддерживает цвета кнопок\n"
+        "(нужна официальная версия от 9 февраля 2026 или новее).",
+        reply_markup=kb,
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("color:"))
+def on_colorcheck(call):
+    """Кнопки нужны только для вида — просто отвечаем на нажатие."""
+    try:
+        bot.answer_callback_query(call.id, "✅ Ваш клиент показывает цвета кнопок.")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @bot.message_handler(commands=["id"])
 def cmd_id(message):
     send_msg(
@@ -1690,7 +1721,8 @@ def main() -> None:
         log.info("Авторизован как @%s (id %s)", me.username, me.id)
         # Работаем через long polling: вебхук (если был) мешает getUpdates.
         bot.delete_webhook()
-        bot.set_my_commands([
+        bot.set_my_commands([  # /colortest намеренно не публикуем: это служебная проверка
+
             types.BotCommand("start", "Главное меню и подача заявки"),
             types.BotCommand("my", "Мои заявки и их статусы"),
             types.BotCommand("help", "Как подать заявку"),

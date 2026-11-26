@@ -790,6 +790,14 @@ class BotFlowTests(unittest.TestCase):
         self.say(1701, "/diag")
         self.assertIn("только администраторам", self.last_plain(1701))
 
+    def test_colortest_is_admin_only_and_sends_three_styles(self):
+        admin = cfg.ADMIN_IDS[0]
+        self.say(admin, "/colortest")
+        styles = [b["style"] for b in self.last_buttons(admin)]
+        self.assertEqual(styles, ["primary", "success", "danger"])
+        self.say(1711, "/colortest")
+        self.assertIn("только администраторам", self.last_plain(1711))
+
     def test_admin_card_has_sections(self):
         self.submit_helper(1640)
         card = self.card_calls()[0]["params"]["text"]
