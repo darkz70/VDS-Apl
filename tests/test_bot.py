@@ -32,7 +32,7 @@ from telebot import types  # noqa: E402
 
 import bot as botmod  # noqa: E402
 import config as cfg  # noqa: E402
-from storage import ApplicationStore, DraftStore, PrefsStore  # noqa: E402
+from storage import ApplicationStore, DraftStore  # noqa: E402
 
 UPDATE_IDS = itertools.count(1)
 BOT_USER = {"id": 999999, "is_bot": True, "first_name": "TestBot",
@@ -191,7 +191,6 @@ class BotFlowTests(unittest.TestCase):
             botmod._states.clear()
             botmod._admin_states.clear()
         botmod.store = ApplicationStore(os.path.join(TMP, f"apps_{uuid.uuid4().hex}.json"))
-        botmod.prefs = PrefsStore(os.path.join(TMP, f"prefs_{uuid.uuid4().hex}.json"))
         botmod.drafts = DraftStore(os.path.join(TMP, f"drafts_{uuid.uuid4().hex}.json"))
 
     # --- helpers ---------------------------------------------------------
@@ -573,59 +572,6 @@ class BotFlowTests(unittest.TestCase):
         self.assertIn("Следующую заявку", self.last_text(uid))
 
 
-    def test_default_button_colors(self):
-        uid = 1500
-        self.say(uid, "/start")
-        buttons = {b["text"]: b for b in self.last_buttons(uid)}
-        self.assertEqual(buttons["📝 Подать заявку"]["style"], "success")
-        self.assertEqual(buttons["📂 Мои заявки"]["style"], cfg.DEFAULT_BUTTON_STYLE)
-        self.assertEqual(buttons["🎨 Цвет кнопок"]["style"], cfg.DEFAULT_BUTTON_STYLE)
-        self.assertIn("Тема:", self.last_text(uid))
-
-    def test_style_picker_offers_three_colors(self):
-        uid = 1501
-        self.say(uid, "/start")
-        self.click(uid, "menu:style")
-        self.assertIn("Цвет кнопок", self.last_text(uid))
-        buttons = self.last_buttons(uid)
-        color_buttons = {b["callback_data"]: b["style"] for b in buttons
-                         if b["callback_data"].startswith("style:set:")}
-        self.assertEqual(color_buttons, {
-            "style:set:primary": "primary",
-            "style:set:success": "success",
-            "style:set:danger": "danger",
-        })
-        self.assertEqual(cfg.BUTTON_STYLES["danger"], "Красный")
-
-    def test_style_choice_applies_and_persists(self):
-        uid = 1502
-        self.say(uid, "/start")
-        self.click(uid, "menu:style")
-        self.click(uid, "style:set:danger")
-        self.assertEqual(botmod.user_style(uid), "danger")
-        alerts = [c["params"].get("text", "") for c in self.api.calls
-                  if c["method"] == "answerCallbackQuery"]
-        self.assertTrue(any("Красный" in a for a in alerts))
-        self.assertIn("Выбран", self.last_text(uid))
-        # Выбор сохранён на диске и переживает рестарт бота
-        reloaded = PrefsStore(botmod.prefs.path)
-        self.assertEqual(reloaded.get(uid).get("button_style"), "danger")
-        # Меню перекрашивается в выбранный цвет
-        self.click(uid, "menu:main")
-        buttons = {b["text"]: b for b in self.last_buttons(uid)}
-        self.assertEqual(buttons["📂 Мои заявки"]["style"], "danger")
-
-    def test_green_and_blue_choices(self):
-        for style in ("primary", "success"):
-            uid = 1503
-            self.say(uid, "/start")
-            self.click(uid, "menu:style")
-            self.click(uid, f"style:set:{style}")
-            self.assertEqual(botmod.user_style(uid), style)
-            self.assertEqual(
-                PrefsStore(botmod.prefs.path).get(uid)["button_style"], style
-            )
-
     def test_admin_decision_buttons_are_colored(self):
         self.submit_helper(1510)
         card = self.card_calls()[0]
@@ -818,15 +764,18 @@ class BotFlowTests(unittest.TestCase):
         self.assertIn("PREMIUM_EMOJI=", text)
         self.assertIn("Premium", text)
 
-    def test_style_command_removed_but_button_works(self):
-        uid = 1720
+    def test_menu_has_no_color_picker_and_fixed_colors(self):
+        uid = 1730
         self.say(uid, "/start")
-        menu_id = self.last_msg_id(uid)
-        self.say(uid, "/style")
-        self.assertIn("Неизвестная команда", self.last_plain(uid))
-        # Выбор цвета остался кнопкой в главном меню
-        self.click(uid, "menu:style", mid=menu_id)
-        self.assertIn("Цвет кнопок", self.last_plain(uid))
+        buttons = {b["text"]: b for b in self.last_buttons(uid)}
+        self.assertFalse(any("Цвет" in text for text in buttons))
+        self.assertNotIn("Тема:", self.last_plain(uid))
+        self.assertEqual(buttons["📝 Подать заявку"]["style"], "primary")
+        self.assertEqual(buttons["📂 Мои заявки"]["style"], "success")
+        self.assertEqual(buttons["❓ Как это работает"]["style"], "danger")
+        self.assertNotIn("style", buttons["ℹ️ О проектах"])
+        # Колбэка выбора цвета больше нет
+        self.assertNotIn("menu:style", [b["callback_data"] for b in buttons.values()])
 
     def test_diag_for_admin_and_denied_for_others(self):
         admin = cfg.ADMIN_IDS[0]

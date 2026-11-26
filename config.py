@@ -210,25 +210,9 @@ def _premium_emoji() -> dict[str, str]:
 
 PREMIUM_EMOJI: dict[str, str] = _premium_emoji()
 
-# --- Оформление: цвет кнопок ---------------------------------------------
-# С Bot API 9.4 (февраль 2026) Telegram разрешает три цвета кнопок:
-# primary (синий), success (зелёный), danger (красный). Пользователь выбирает
-# любой из трёх кнопками в разделе «Цвет кнопок», выбор запоминается.
-BUTTON_STYLES: dict[str, str] = {
-    "primary": "Синий",
-    "success": "Зелёный",
-    "danger": "Красный",
-}
-STYLE_EMOJI: dict[str, str] = {
-    "primary": "🔵",
-    "success": "🟢",
-    "danger": "🔴",
-}
-DEFAULT_BUTTON_STYLE = _env("DEFAULT_BUTTON_STYLE").lower() or "primary"
-if DEFAULT_BUTTON_STYLE not in BUTTON_STYLES:
-    DEFAULT_BUTTON_STYLE = "primary"
-# Настройки пользователей (выбранный цвет кнопок) лежат рядом с заявками.
-PREFS_PATH = os.path.join(DATA_DIR, "prefs.json")
+# --- Оформление кнопок ----------------------------------------------------
+# Цвета кнопок Bot API 9.4 (danger/success/primary) заданы жёстко в bot.py,
+# пользователь их не выбирает. Фото-обложки нет — только текст и кнопки.
 # Незаконченные анкеты: пользователь может вернуться и продолжить с того же вопроса.
 DRAFTS_PATH = os.path.join(DATA_DIR, "drafts.json")
 DRAFT_TTL_DAYS = _env_int("DRAFT_TTL_DAYS", 7)

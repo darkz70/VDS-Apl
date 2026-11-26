@@ -27,7 +27,7 @@ import telebot
 from telebot import types
 
 import config as cfg
-from storage import ApplicationStore, DraftStore, PrefsStore
+from storage import ApplicationStore, DraftStore
 
 logging.basicConfig(
     level=logging.INFO,
@@ -45,7 +45,6 @@ bot = telebot.TeleBot(
     num_threads=4,
 )
 store = ApplicationStore(cfg.DB_PATH)
-prefs = PrefsStore(cfg.PREFS_PATH)
 drafts = DraftStore(cfg.DRAFTS_PATH, cfg.DRAFT_TTL_DAYS)
 
 # Состояния анкет пользователей и отдельно — ожидание текста от админов.
@@ -187,14 +186,20 @@ def _without_styles(kb):
         return kb
 
 
-def _call_without_parse_mode(func, args: tuple, text: str, kwargs: dict):
+def _call_without_parse_mode_call(call, text: str, kwargs: dict):
     """Последний рубеж: отправляем обычный текст без разметки."""
     old_mode = getattr(bot, "parse_mode", None)
     bot.parse_mode = None
     try:
-        return func(*args, text, **kwargs)
+        return call(text, kwargs)
     finally:
         bot.parse_mode = old_mode
+
+
+def _call_without_parse_mode(func, args: tuple, text: str, kwargs: dict):
+    return _call_without_parse_mode_call(
+        lambda body, extra: func(*args, body, **extra), text, kwargs
+    )
 
 
 def _is_formatting_error(exc: Exception) -> bool:
@@ -205,7 +210,7 @@ def _is_formatting_error(exc: Exception) -> bool:
     ))
 
 
-def _send_rendered(func, args: tuple, text: str, kwargs: dict):
+def _send_with_fallbacks(call, text: str, kwargs: dict):
     """Отправка с пошаговым упрощением, чтобы сообщение не терялось.
 
     1. премиум-эмодзи + цветные кнопки + MarkdownV2;
@@ -240,8 +245,8 @@ def _send_rendered(func, args: tuple, text: str, kwargs: dict):
     for index, (body, extra, no_parse_mode) in enumerate(attempts):
         try:
             if no_parse_mode:
-                return _call_without_parse_mode(func, args, body, extra)
-            return func(*args, body, **extra)
+                return _call_without_parse_mode_call(call, body, extra)
+            return call(body, extra)
         except telebot.apihelper.ApiTelegramException as exc:
             if not _is_formatting_error(exc):
                 raise
@@ -251,6 +256,10 @@ def _send_rendered(func, args: tuple, text: str, kwargs: dict):
                 exc, index + 2, len(attempts),
             )
     raise last_error
+
+
+def _send_rendered(func, args: tuple, text: str, kwargs: dict):
+    return _send_with_fallbacks(lambda body, extra: func(*args, body, **extra), text, kwargs)
 
 
 def send_msg(chat_id: int, text: str, **kwargs):
@@ -494,22 +503,18 @@ def project_labels(keys: list[str]) -> str:
 
 
 def markup(rows, uid: int | None = None) -> types.InlineKeyboardMarkup:
-    """Inline-клавиатура с цветными кнопками (Bot API 9.4).
+    """Inline-клавиатура. Цвет кнопки задаётся в кортеже: (текст, data, style).
 
-    Элемент строки: ``(текст, callback_data)`` — кнопка в цвете пользователя,
-    либо ``(текст, callback_data, style)`` — конкретный цвет: ``primary``
-    (синий), ``success`` (зелёный), ``danger`` (красный) или ``None``
-    (стандартное оформление клиента).
+    style: ``primary`` (синий), ``success`` (зелёный), ``danger`` (красный)
+    или ``None`` — обычная кнопка. Пользователь цвет не выбирает, он зашит
+    в логику экрана (Bot API 9.4).
     """
-    accent = user_style(uid)
     kb = types.InlineKeyboardMarkup()
     for row in rows:
         buttons = []
         for item in row:
             text, data = item[0], item[1]
-            style = item[2] if len(item) > 2 else "accent"
-            if style == "accent":
-                style = accent
+            style = item[2] if len(item) > 2 else None
             if style is None:
                 buttons.append(types.InlineKeyboardButton(text=text, callback_data=data))
             else:
@@ -518,14 +523,6 @@ def markup(rows, uid: int | None = None) -> types.InlineKeyboardMarkup:
                 )
         kb.row(*buttons)
     return kb
-
-
-def user_style(uid: int | None) -> str:
-    """Выбранный пользователем цвет кнопок (по умолчанию из config)."""
-    if uid is None:
-        return cfg.DEFAULT_BUTTON_STYLE
-    style = prefs.get(uid).get("button_style")
-    return style if style in cfg.BUTTON_STYLES else cfg.DEFAULT_BUTTON_STYLE
 
 
 def progress_bar(done: int, total: int, width: int = 10) -> str:
@@ -609,7 +606,6 @@ def header(title: str, subtitle: str = "") -> str:
 
 
 def main_menu_text(uid: int | None = None, draft: dict | None = None) -> str:
-    style = user_style(uid)
     draft_block = ""
     if draft:
         draft_block = (
@@ -628,9 +624,6 @@ def main_menu_text(uid: int | None = None, draft: dict | None = None) -> str:
         f"{DIVIDER}\n"
         + draft_block
         + "Заявку видят только два администратора, ответ придёт в этот чат.\n\n"
-        f":style: Тема: {cfg.STYLE_EMOJI.get(style, '🔵')} "
-        f"**{esc(cfg.BUTTON_STYLES.get(style, 'Синий'))}** · "
-        "меняется в «Цвет кнопок»\n\n"
         "Нажмите «Подать заявку», чтобы начать."
     )
 
@@ -640,9 +633,10 @@ def main_menu_kb(uid: int | None = None, draft: dict | None = None):
     if draft:
         rows.append([("▶️ Продолжить заявку", "menu:resume", "success")])
     rows += [
-        [("📝 Подать заявку", "menu:apply", "primary" if draft else "success")],
-        [("📂 Мои заявки", "menu:my"), ("🎨 Цвет кнопок", "menu:style")],
-        [("ℹ️ О проектах", "menu:about"), ("❓ Как это работает", "menu:help")],
+        [("📝 Подать заявку", "menu:apply", "primary")],
+        [("📂 Мои заявки", "menu:my", "success"),
+         ("❓ Как это работает", "menu:help", "danger")],
+        [("ℹ️ О проектах", "menu:about")],
     ]
     return markup(rows, uid)
 
@@ -666,9 +660,9 @@ def show_roles(uid: int, st: dict) -> None:
         lines += [f"{number} {esc(role['label'])}", f"     __{esc(role['about'])}__", ""]
     lines.append("__Один человек может подать заявку только в одно направление за раз.__")
     kb = markup([
-        [("🎬 Контент мейкер", f"role:{cfg.CONTENT_MAKER}")],
-        [("🛠 Хелпер", f"role:{cfg.HELPER}")],
-        [("📚 Редактор Вики (Fandom)", f"role:{cfg.WIKI_EDITOR}")],
+        [("🎬 Контент мейкер", f"role:{cfg.CONTENT_MAKER}", "primary")],
+        [("🛠 Хелпер", f"role:{cfg.HELPER}", "success")],
+        [("📚 Редактор Вики (Fandom)", f"role:{cfg.WIKI_EDITOR}", "danger")],
         [("◀️ Назад", "menu:main", None)],
     ], uid)
     show_screen(uid, st, "\n".join(lines), kb, "roles")
@@ -700,42 +694,6 @@ def show_projects(uid: int, st: dict, selected: list[str]) -> None:
     show_screen(uid, st, text, markup(rows, uid), "projects")
 
 
-def show_style(uid: int, st: dict, saved: str | None = None) -> None:
-    current = user_style(uid)
-    lines = [
-        header("🎨 Цвет кнопок", "Три цвета — выбирайте любой"),
-        "",
-        "Telegram разрешает ботам три цвета кнопок. Нажмите на нужный — "
-        "интерфейс сразу перекрасится, а выбор сохранится.",
-        "",
-        "🔵 **Синий** — классический, как у большинства ботов",
-        "🟢 **Зелёный** — спокойный и дружелюбный",
-        "🔴 **Красный** — яркий и строгий",
-        "",
-        f"**Сейчас:** {cfg.STYLE_EMOJI[current]} "
-        f"{esc(cfg.BUTTON_STYLES[current])}",
-    ]
-    if saved:
-        lines += [
-            "",
-            f"✅ Выбран {cfg.STYLE_EMOJI[saved]} "
-            f"**{esc(cfg.BUTTON_STYLES[saved])}** — меню и анкета уже в этом цвете.",
-        ]
-    lines += [
-        "",
-        "__Цвета видны в Telegram, обновлённом после 9 февраля 2026. "
-        "В старых версиях кнопки останутся обычными — на работу бота это не влияет.__",
-    ]
-    rows = []
-    for key, label in cfg.BUTTON_STYLES.items():
-        mark = "✅ " if key == current else ""
-        rows.append([
-            (f"{mark}{cfg.STYLE_EMOJI[key]} {label}", f"style:set:{key}", key)
-        ])
-    rows.append([("🏠 В меню", "menu:main", None)])
-    show_screen(uid, st, "\n".join(lines), markup(rows, uid), "menu")
-
-
 def show_help(uid: int, st: dict) -> None:
     text = "\n".join([
         header("❓ Как подать заявку", "Четыре простых шага"),
@@ -748,7 +706,6 @@ def show_help(uid: int, st: dict) -> None:
         f"{DIVIDER}",
         "🔗 В вопросе про канал нужна ссылка только на **YouTube или Twitch**.",
         "⏳ Отправлять заявки можно **не чаще раза в час** — защита от спама.",
-        "🎨 «Цвет кнопок» — три цвета на выбор, выбор запоминается.",
         "💾 Черновик анкеты сохраняется: можно закрыть чат и продолжить позже.",
         "✏️ На проверке любой ответ можно исправить кнопкой «✏️ N».",
         "",
@@ -1584,19 +1541,9 @@ def on_callback(call):
             )
         elif data == "menu:my":
             show_my(uid, st)
-        elif data == "menu:style":
-            show_style(uid, st)
         elif data == "nav:roles":
             show_roles(uid, st)
 
-        # --- цвет кнопок: любой из трёх, выбор запоминается ---------------
-        elif action == "style" and len(parts) > 2 and parts[1] == "set":
-            style = parts[2]
-            if style not in cfg.BUTTON_STYLES:
-                return
-            prefs.update(uid, button_style=style)
-            ack(f"Цвет кнопок: {cfg.STYLE_EMOJI[style]} {cfg.BUTTON_STYLES[style]}")
-            show_style(uid, st, saved=style)
 
         # --- выбор направления ---------------------------------------------
         elif action == "role" and len(parts) > 1:
