@@ -1348,18 +1348,6 @@ def cmd_my(message):
     show_my(message.from_user.id, st)
 
 
-def _menu_kb_summary() -> str:
-    """Что именно уходит в кнопках меню: видно, есть ли поле style."""
-    try:
-        kb = main_menu_kb(None).to_dict()["inline_keyboard"]
-    except Exception as exc:  # noqa: BLE001
-        return f"ошибка сборки: {exc}"
-    return ", ".join(
-        f"{button['text']}={button.get('style', '—')}"
-        for row in kb for button in row
-    )
-
-
 @bot.message_handler(commands=["diag"])
 def cmd_diag(message):
     uid = message.from_user.id
@@ -1381,7 +1369,6 @@ def cmd_diag(message):
             f"Данные: `{cfg.DATA_DIR}`",
             f"Заявок: `{len(store.recent(10 ** 6))}` · "
             f"черновиков: `{drafts.count()}`",
-            f"Клавиатура меню: `{_menu_kb_summary()}`",
             f"Последняя ошибка: `{_last_error or 'нет'}`",
             f"Последний откат: `{_last_fallback or 'нет'}`",
         ]),

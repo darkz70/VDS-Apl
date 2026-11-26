@@ -787,7 +787,6 @@ class BotFlowTests(unittest.TestCase):
         self.assertIn("Сборка", text)
         self.assertIn(botmod.BOT_VERSION, text)
         self.assertIn("Цветные кнопки", text)
-        self.assertIn("Клавиатура меню", text)
         self.assertIn("Последний откат", text)
         self.say(1701, "/diag")
         self.assertIn("только администраторам", self.last_plain(1701))
