@@ -11,6 +11,18 @@ import threading
 from typing import Any
 
 
+def _atomic_write_json(path: str, data: Any) -> None:
+    """Атомарная запись JSON, чтобы перезапуск хостинга не обрезал файл."""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
 class ApplicationStore:
     def __init__(self, path: str):
         self.path = path
@@ -37,14 +49,7 @@ class ApplicationStore:
 
     def save(self) -> None:
         """Атомарная запись, чтобы перезапуск хостинга не обрезал файл."""
-        directory = os.path.dirname(os.path.abspath(self.path))
-        os.makedirs(directory, exist_ok=True)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(self._data, fh, ensure_ascii=False, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self.path)
+        _atomic_write_json(self.path, self._data)
 
     # --- публичный API ---------------------------------------------------
     def create(self, **fields: Any) -> dict[str, Any]:
@@ -103,3 +108,44 @@ class ApplicationStore:
             apps = [dict(a) for a in self._data["applications"].values()]
         apps.sort(key=lambda a: a.get("id", 0), reverse=True)
         return apps[:limit]
+
+
+class PrefsStore:
+    """Пользовательские настройки оформления (сейчас — цвет кнопок).
+
+    Telegram Bot API 9.4 разрешает три цвета inline-кнопок, поэтому выбранный
+    пользователем цвет сохраняется между запусками и переживает рестарт бота.
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        self._lock = threading.RLock()
+        self._data: dict[str, Any] = {"users": {}}
+        self._load()
+
+    def _load(self) -> None:
+        if not os.path.exists(self.path):
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("users"), dict):
+                self._data = data
+        except (OSError, ValueError):
+            try:
+                os.replace(self.path, self.path + ".broken")
+            except OSError:
+                pass
+
+    def get(self, user_id: int) -> dict[str, Any]:
+        with self._lock:
+            prefs = self._data["users"].get(str(int(user_id)))
+            return dict(prefs) if isinstance(prefs, dict) else {}
+
+    def update(self, user_id: int, **fields: Any) -> dict[str, Any]:
+        with self._lock:
+            key = str(int(user_id))
+            user_prefs = self._data["users"].setdefault(key, {})
+            user_prefs.update(fields)
+            _atomic_write_json(self.path, self._data)
+            return dict(user_prefs)

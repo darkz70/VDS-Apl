@@ -20,7 +20,7 @@ import telebot
 from telebot import types
 
 import config as cfg
-from storage import ApplicationStore
+from storage import ApplicationStore, PrefsStore
 
 logging.basicConfig(
     level=logging.INFO,
@@ -38,6 +38,7 @@ bot = telebot.TeleBot(
     num_threads=4,
 )
 store = ApplicationStore(cfg.DB_PATH)
+prefs = PrefsStore(cfg.PREFS_PATH)
 
 # Состояния анкет пользователей и отдельно — ожидание текста от админов.
 _states: dict[int, dict] = {}
@@ -210,8 +211,8 @@ def cooldown_text(left: int) -> str:
 def show_blocked(uid: int, st: dict, text: str) -> None:
     show_screen(uid, st, text, markup([
         [("📂 Мои заявки", "menu:my")],
-        [("🏠 Главное меню", "menu:main")],
-    ]), "menu")
+        [("🏠 Главное меню", "menu:main", None)],
+    ], uid), "menu")
 
 
 def user_info(user) -> dict[str, str]:
@@ -228,11 +229,46 @@ def project_labels(keys: list[str]) -> str:
     return esc(", ".join(cfg.PROJECTS.get(k, k) for k in keys)) or "—"
 
 
-def markup(rows: list[list[tuple[str, str]]]) -> types.InlineKeyboardMarkup:
+def markup(rows, uid: int | None = None) -> types.InlineKeyboardMarkup:
+    """Inline-клавиатура с цветными кнопками (Bot API 9.4).
+
+    Элемент строки: ``(текст, callback_data)`` — кнопка в цвете пользователя,
+    либо ``(текст, callback_data, style)`` — конкретный цвет: ``primary``
+    (синий), ``success`` (зелёный), ``danger`` (красный) или ``None``
+    (стандартное оформление клиента).
+    """
+    accent = user_style(uid)
     kb = types.InlineKeyboardMarkup()
     for row in rows:
-        kb.row(*[types.InlineKeyboardButton(text=t, callback_data=d) for t, d in row])
+        buttons = []
+        for item in row:
+            text, data = item[0], item[1]
+            style = item[2] if len(item) > 2 else "accent"
+            if style == "accent":
+                style = accent
+            if style is None:
+                buttons.append(types.InlineKeyboardButton(text=text, callback_data=data))
+            else:
+                buttons.append(
+                    types.InlineKeyboardButton(text=text, callback_data=data, style=style)
+                )
+        kb.row(*buttons)
     return kb
+
+
+def user_style(uid: int | None) -> str:
+    """Выбранный пользователем цвет кнопок (по умолчанию из config)."""
+    if uid is None:
+        return cfg.DEFAULT_BUTTON_STYLE
+    style = prefs.get(uid).get("button_style")
+    return style if style in cfg.BUTTON_STYLES else cfg.DEFAULT_BUTTON_STYLE
+
+
+def progress_bar(done: int, total: int, width: int = 10) -> str:
+    """Полоса прогресса анкеты: ▰▰▰▱▱▱▱▱▱▱."""
+    total = max(1, total)
+    filled = max(0, min(width, round(width * done / total)))
+    return "▰" * filled + "▱" * (width - filled)
 
 
 def get_state(uid: int) -> dict | None:
@@ -300,29 +336,42 @@ def show_screen(uid: int, st: dict, text: str, kb, flow: str) -> None:
 # =========================================================================
 # Тексты и клавиатуры
 # =========================================================================
-def main_menu_text() -> str:
+DIVIDER = "─" * 18
+
+
+def header(title: str, subtitle: str = "") -> str:
+    line = f"<b>{title}</b>\n{DIVIDER}"
+    return f"{line}\n{subtitle}" if subtitle else line
+
+
+def main_menu_text(uid: int | None = None) -> str:
+    style = user_style(uid)
     return (
-        "👋 <b>Официальный бот заявок</b> | " + esc(cfg.COMMUNITY_NAME) + "\n\n"
-        "Набор в команду проектов открыт. Доступные направления:\n"
+        f"🏛 <b>Официальный бот заявок</b>\n"
+        f"{DIVIDER}\n"
+        f"<b>{esc(cfg.COMMUNITY_NAME)}</b> · набор в команду открыт\n\n"
         "🎬 <b>Контент мейкер</b> — VoidSMP и/или Майнкилд\n"
         "🛠 <b>Хелпер</b> — помощь игрокам и порядок на сервере\n"
-        "📚 <b>Редактор Вики (Fandom)</b> — статьи, лор и оформление\n\n"
-        "Заявку рассматривают только два администратора. "
-        "Решение придёт сюда же, в этот чат.\n\n"
+        "📚 <b>Редактор Вики (Fandom)</b> — статьи, лор и оформление\n"
+        f"{DIVIDER}\n"
+        "Заявку видят только два администратора, ответ придёт в этот чат.\n\n"
+        f"🎨 Тема: {cfg.STYLE_EMOJI.get(style, '🔵')} "
+        f"<b>{esc(cfg.BUTTON_STYLES.get(style, 'Синий'))}</b> · "
+        "меняется в «Цвет кнопок»\n\n"
         "Нажмите «Подать заявку», чтобы начать."
     )
 
 
-def main_menu_kb():
+def main_menu_kb(uid: int | None = None):
     return markup([
-        [("📝 Подать заявку", "menu:apply")],
+        [("📝 Подать заявку", "menu:apply", "success")],
+        [("📂 Мои заявки", "menu:my"), ("🎨 Цвет кнопок", "menu:style")],
         [("ℹ️ О проектах", "menu:about"), ("❓ Как это работает", "menu:help")],
-        [("📂 Мои заявки", "menu:my")],
-    ])
+    ], uid)
 
 
 def show_main(uid: int, st: dict) -> None:
-    show_screen(uid, st, main_menu_text(), main_menu_kb(), "menu")
+    show_screen(uid, st, main_menu_text(uid), main_menu_kb(uid), "menu")
 
 
 def show_roles(uid: int, st: dict) -> None:
@@ -330,84 +379,143 @@ def show_roles(uid: int, st: dict) -> None:
     st.pop("projects", None)
     st.pop("answers", None)
     st.pop("step", None)
-    lines = ["📝 <b>Выберите направление</b>", ""]
-    for role in cfg.ROLES.values():
-        lines.append(f"{esc(role['label'])} — {esc(role['about'])}")
-    lines += ["", "<i>После выбора ответьте на несколько вопросов — это займёт 2–3 минуты.</i>"]
+    lines = [
+        header("📝 Выберите направление", "Шаг 1 из 2 · анкета займёт 2–3 минуты"),
+        "",
+    ]
+    for number, role in zip(["1️⃣", "2️⃣", "3️⃣"], cfg.ROLES.values()):
+        lines += [f"{number} {esc(role['label'])}", f"     <i>{esc(role['about'])}</i>", ""]
+    lines.append("<i>Один человек может подать заявку только в одно направление за раз.</i>")
     kb = markup([
         [("🎬 Контент мейкер", f"role:{cfg.CONTENT_MAKER}")],
         [("🛠 Хелпер", f"role:{cfg.HELPER}")],
         [("📚 Редактор Вики (Fandom)", f"role:{cfg.WIKI_EDITOR}")],
-        [("◀️ Назад", "menu:main")],
-    ])
+        [("◀️ Назад", "menu:main", None)],
+    ], uid)
     show_screen(uid, st, "\n".join(lines), kb, "roles")
 
 
 def show_projects(uid: int, st: dict, selected: list[str]) -> None:
-    chosen = project_labels(selected) if selected else "ничего"
-    text = (
-        "🎬 <b>Контент мейкер</b>\n\n"
-        "Отметьте проект(ы), для которых хотите создавать контент: "
-        "VoidSMP и Майнкилд можно выбрать вместе, нажав на оба.\n\n"
-        f"<b>Выбрано:</b> {chosen}\n\n"
-        "<i>Нажмите на проект, чтобы отметить/снять его, затем «Продолжить».</i>"
-    )
+    chosen = project_labels(selected) if selected else "<i>пока ничего</i>"
+    text = "\n".join([
+        header("🎬 Контент мейкер", "Шаг 1 из 2 · выберите проекты"),
+        "",
+        "Отметьте проект(ы), для которых хотите создавать контент:",
+        "VoidSMP и Майнкилд можно выбрать вместе — нажмите обе кнопки.",
+        "",
+        f"<b>Выбрано:</b> {chosen}",
+        "",
+        "<i>Нажатие переключает проект, «Продолжить» открывает анкету.</i>",
+    ])
     rows = []
     for key, label in cfg.PROJECTS.items():
-        mark = "✅ " if key in selected else "▫️ "
-        rows.append([(mark + label, f"proj:toggle:{key}")])
+        if key in selected:
+            rows.append([(f"✅ {label}", f"proj:toggle:{key}", "success")])
+        else:
+            rows.append([(f"▫️ {label}", f"proj:toggle:{key}", None)])
     rows += [
-        [("▶️ Продолжить", "proj:next")],
-        [("◀️ К направлениям", "nav:roles")],
+        [("▶️ Продолжить", "proj:next", "success")],
+        [("◀️ К направлениям", "nav:roles", None)],
     ]
     st["projects"] = list(selected)
-    show_screen(uid, st, text, markup(rows), "projects")
+    show_screen(uid, st, text, markup(rows, uid), "projects")
+
+
+def show_style(uid: int, st: dict, saved: str | None = None) -> None:
+    current = user_style(uid)
+    lines = [
+        header("🎨 Цвет кнопок", "Три цвета — выбирайте любой"),
+        "",
+        "Telegram разрешает ботам три цвета кнопок. Нажмите на нужный — "
+        "интерфейс сразу перекрасится, а выбор сохранится.",
+        "",
+        "🔵 <b>Синий</b> — классический, как у большинства ботов",
+        "🟢 <b>Зелёный</b> — спокойный и дружелюбный",
+        "🔴 <b>Красный</b> — яркий и строгий",
+        "",
+        f"<b>Сейчас:</b> {cfg.STYLE_EMOJI[current]} "
+        f"{esc(cfg.BUTTON_STYLES[current])}",
+    ]
+    if saved:
+        lines += [
+            "",
+            f"✅ Выбран {cfg.STYLE_EMOJI[saved]} "
+            f"<b>{esc(cfg.BUTTON_STYLES[saved])}</b> — меню и анкета уже в этом цвете.",
+        ]
+    lines += [
+        "",
+        "<i>Цвета видны в Telegram, обновлённом после 9 февраля 2026. "
+        "В старых версиях кнопки останутся обычными — на работу бота это не влияет.</i>",
+    ]
+    rows = []
+    for key, label in cfg.BUTTON_STYLES.items():
+        mark = "✅ " if key == current else ""
+        rows.append([
+            (f"{mark}{cfg.STYLE_EMOJI[key]} {label}", f"style:set:{key}", key)
+        ])
+    rows.append([("🏠 В меню", "menu:main", None)])
+    show_screen(uid, st, "\n".join(lines), markup(rows, uid), "menu")
 
 
 def show_help(uid: int, st: dict) -> None:
-    text = (
-        "❓ <b>Как подать заявку</b>\n\n"
-        "1️⃣ Нажмите «Подать заявку» и выберите направление.\n"
-        "2️⃣ Для <b>Контент мейкера</b> отметьте VoidSMP и/или Майнкилд (можно оба).\n"
-        "3️⃣ Ответьте на вопросы анкеты текстовыми сообщениями.\n"
-        "4️⃣ Проверьте ответы и нажмите «Отправить».\n"
-        "5️⃣ Заявка уйдёт двум администраторам; решение придёт в этот чат.\n\n"
-        "🔗 В вопросе про канал нужна ссылка только на <b>YouTube или Twitch</b>.\n"
-        "⏳ Отправлять заявки можно <b>не чаще раза в час</b> — защита от спама.\n\n"
-        "<b>Команды:</b>\n"
-        "/start — главное меню\n"
-        "/my — мои заявки и их статусы\n"
-        "/cancel — отменить заполнение\n"
-        "/help — эта справка\n\n"
-        "<i>Пока заявка на рассмотрении, подать вторую нельзя.</i>"
-    )
-    show_screen(uid, st, text, markup([[("◀️ В меню", "menu:main")]]), "menu")
+    text = "\n".join([
+        header("❓ Как подать заявку", "Четыре простых шага"),
+        "",
+        "1️⃣ «Подать заявку» → выберите направление.",
+        "2️⃣ Для <b>Контент мейкера</b> отметьте VoidSMP и/или Майнкилд (можно оба).",
+        "3️⃣ Ответьте на вопросы анкеты текстовыми сообщениями.",
+        "4️⃣ Проверьте ответы и нажмите «Отправить».",
+        "",
+        f"{DIVIDER}",
+        "🔗 В вопросе про канал нужна ссылка только на <b>YouTube или Twitch</b>.",
+        "⏳ Отправлять заявки можно <b>не чаще раза в час</b> — защита от спама.",
+        "🎨 «Цвет кнопок» — три цвета на выбор, выбор запоминается.",
+        "",
+        "<b>Команды</b>",
+        "/start — главное меню",
+        "/my — мои заявки и их статусы",
+        "/style — цвет кнопок",
+        "/cancel — отменить заполнение",
+        "/help — эта справка",
+        "",
+        "<i>Пока заявка на рассмотрении, подать вторую нельзя.</i>",
+    ])
+    show_screen(uid, st, text, markup([[("◀️ В меню", "menu:main")]], uid), "menu")
 
 
 def show_about(uid: int, st: dict) -> None:
-    text = (
-        f"ℹ️ <b>О проектах {esc(cfg.COMMUNITY_NAME)}</b>\n\n"
-        "Это официальный бот для набора в команду. Мы ищем:\n\n"
+    text = "\n".join([
+        header(f"ℹ️ О проектах {cfg.COMMUNITY_NAME}"),
+        "",
+        "Это официальный бот для набора в команду. Мы ищем:",
+        "",
         "🎬 <b>Контент мейкеров</b> — видео, стримы и посты по VoidSMP и Майнкилд "
-        "(можно выбрать оба проекта).\n"
-        "🛠 <b>Хелперов</b> — помощь игрокам, ответы на вопросы, порядок на сервере.\n"
-        "📚 <b>Редакторов Вики</b> — ведение Fandom-вики: лор, персонажи, события, оформление.\n\n"
-        "<i>Персональные данные не публикуются: анкета видна только администраторам.</i>"
-    )
-    show_screen(uid, st, text, markup([[("◀️ В меню", "menu:main")]]), "menu")
+        "(можно выбрать оба проекта).",
+        "🛠 <b>Хелперов</b> — помощь игрокам, ответы на вопросы, порядок на сервере.",
+        "📚 <b>Редакторов Вики</b> — ведение Fandom-вики: лор, персонажи, события, "
+        "оформление.",
+        "",
+        "<i>Анкета не публикуется: её видят только два администратора.</i>",
+    ])
+    show_screen(uid, st, text, markup([[("◀️ В меню", "menu:main")]], uid), "menu")
 
 
 def show_my(uid: int, st: dict) -> None:
     apps = store.by_user(uid)
     if not apps:
-        text = "📂 <b>Мои заявки</b>\n\nУ вас пока нет заявок. Нажмите «Подать заявку»."
+        text = "\n".join([
+            header("📂 Мои заявки"),
+            "",
+            "У вас пока нет заявок.",
+            "Нажмите «Подать заявку», чтобы отправить первую.",
+        ])
     else:
-        lines = ["📂 <b>Мои заявки</b>", ""]
+        lines = [header("📂 Мои заявки"), ""]
         for app in sorted(apps, key=lambda a: a["id"], reverse=True)[:10]:
             role = cfg.ROLES.get(app["role"], {}).get("label", app["role"])
             lines.append(
-                f"№{app['id']:04d} · {esc(role)} · "
-                f"{esc(cfg.STATUS_LABELS.get(app['status'], app['status']))} · "
+                f"№{app['id']:04d} · {esc(role)}\n"
+                f"     {esc(cfg.STATUS_LABELS.get(app['status'], app['status']))} · "
                 f"{esc(fmt_dt(app.get('created_at')))}"
             )
         left = cooldown_left(uid)
@@ -417,9 +525,9 @@ def show_my(uid: int, st: dict) -> None:
         lines += ["", "<i>Решение по заявке приходит в этот чат автоматически.</i>"]
         text = "\n".join(lines)
     show_screen(uid, st, text, markup([
-        [("📝 Подать заявку", "menu:apply")],
+        [("📝 Подать заявку", "menu:apply", "success")],
         [("◀️ В меню", "menu:main")],
-    ]), "menu")
+    ], uid), "menu")
 
 
 # =========================================================================
@@ -441,20 +549,29 @@ def show_question(uid: int, st: dict) -> None:
     role = cfg.ROLES[st["role"]]
     idx = st["step"]
     total = len(role["questions"])
-    lines = [f"📝 <b>Заявка: {esc(role['title'])}</b>"]
+    percent = round((idx + 1) * 100 / max(1, total))
+    lines = [
+        header(f"📝 {role['title']}", f"Шаг 2 из 2 · вопрос {idx + 1} из {total}"),
+    ]
     if st.get("projects"):
         lines.append(f"<b>Проекты:</b> {project_labels(st['projects'])}")
-    lines += ["", f"<b>Вопрос {idx + 1} из {total}</b>", esc(role["questions"][idx]), ""]
+    lines += [
+        "",
+        f"{progress_bar(idx + 1, total)} <b>Вопрос {idx + 1} из {total}</b> · {percent}%",
+        f"{DIVIDER}",
+        f"<b>{esc(role['questions'][idx])}</b>",
+        "",
+    ]
     previous = st["answers"][idx]
     if previous:
-        lines += [f"<i>Ваш предыдущий ответ:</i> {esc(previous[:200])}", ""]
+        lines += [f"<i>Ваш прошлый ответ:</i> {esc(previous[:200])}", ""]
     lines.append(
-        f"<i>Ответьте одним текстовым сообщением (до {cfg.MAX_ANSWER_LEN} символов). "
+        f"<i>Пришлите ответ одним сообщением (до {cfg.MAX_ANSWER_LEN} символов). "
         "/cancel — отменить.</i>"
     )
     kb = markup([
-        [("◀️ Назад", "form:back"), ("❌ Отмена", "form:cancel")],
-    ])
+        [("◀️ Назад", "form:back", None), ("❌ Отмена", "form:cancel", "danger")],
+    ], uid)
     show_screen(uid, st, "\n".join(lines), kb, "form")
 
 
@@ -463,24 +580,31 @@ def summary(st: dict) -> str:
     lines = [f"<b>Направление:</b> {esc(role['label'])}"]
     if st.get("projects"):
         lines.append(f"<b>Проекты:</b> {project_labels(st['projects'])}")
-    lines.append("")
+    lines += ["", DIVIDER, ""]
     for idx, question in enumerate(role["questions"]):
         answer = st["answers"][idx] or "—"
-        lines += [f"<b>{idx + 1}. {esc(question)}</b>", esc(answer), ""]
+        lines += [
+            f"{idx + 1}. <b>{esc(question)}</b>",
+            f"     {esc(answer)}",
+            "",
+        ]
     return "\n".join(lines).strip()
 
 
 def show_preview(uid: int, st: dict) -> None:
-    text = (
-        "🔍 <b>Проверьте заявку перед отправкой</b>\n\n"
-        + summary(st)
-        + "\n\n<i>Если всё верно — отправляйте. Заявку увидят только администраторы.</i>"
-    )
-    kb = markup([
-        [("📨 Отправить заявку", "form:submit")],
-        [("✏️ Заполнить заново", "form:restart"), ("◀️ Последний вопрос", "form:back")],
-        [("❌ Отмена", "form:cancel")],
+    text = "\n".join([
+        header("🔍 Проверьте заявку перед отправкой", "Анкета заполнена полностью"),
+        "",
+        summary(st),
+        "",
+        "<i>Если всё верно — отправляйте. Заявку увидят только администраторы.</i>",
     ])
+    kb = markup([
+        [("📨 Отправить заявку", "form:submit", "success")],
+        [("✏️ Заполнить заново", "form:restart", None),
+         ("◀️ Последний вопрос", "form:back", None)],
+        [("❌ Отмена", "form:cancel", "danger")],
+    ], uid)
     show_screen(uid, st, text, kb, "preview")
 
 
@@ -515,7 +639,7 @@ def submit_application(uid: int, st: dict) -> None:
             uid, st,
             "⏳ У вас уже есть заявка на рассмотрении. Дождитесь решения — "
             "оно придёт в этот чат.\n\n📂 /my — статус заявки",
-            markup([[("◀️ В меню", "menu:main")]]),
+            markup([[("◀️ В меню", "menu:main", None)]], uid),
             "menu",
         )
         return
@@ -539,21 +663,25 @@ def submit_application(uid: int, st: dict) -> None:
     )
     notify_admins(app)
     number = f"№{app['id']:04d}"
-    text = (
-        f"✅ <b>Заявка {number} отправлена!</b>\n\n"
-        f"Направление: {esc(role['label'])}\n"
-        + (f"Проекты: {project_labels(app['projects'])}\n" if app["projects"] else "")
-        + "\nЗаявку рассматривают два администратора. Как только будет решение, "
-        "бот напишет сюда.\n\n📂 /my — статус заявки"
-    )
+    text = "\n".join([
+        header(f"✅ Заявка {number} отправлена!", "Спасибо, что хотите в команду"),
+        "",
+        f"<b>Направление:</b> {esc(role['label'])}",
+        *([f"<b>Проекты:</b> {project_labels(app['projects'])}"] if app["projects"] else []),
+        "",
+        "Заявку рассматривают два администратора. Как только будет решение, "
+        "бот напишет сюда.",
+        "",
+        "📂 /my — статус заявки",
+    ])
     # Редактируем то же сообщение в подтверждение — меню остаётся «живым».
     message_id = st.get("message_id")
     st.clear()
     st.update({"flow": "menu", "message_id": message_id, "user": person})
     show_screen(uid, st, text, markup([
         [("🏠 Главное меню", "menu:main")],
-        [("📂 Мои заявки", "menu:my")],
-    ]), "menu")
+        [("📂 Мои заявки", "menu:my", None)],
+    ], uid), "menu")
     log.info("Новая заявка %s от %s (%s)", number, uid, app["role"])
 
 
@@ -589,9 +717,11 @@ def format_application(app: dict) -> str:
 
 
 def admin_keyboard(app_id: int):
+    """Кнопки решения: зелёная «Принять», красная «Отклонить»."""
     return markup([
-        [("✅ Принять", f"dec:accept:{app_id}"), ("❌ Отклонить", f"dec:reject:{app_id}")],
-        [("💬 Написать заявителю", f"dec:reply:{app_id}")],
+        [("✅ Принять", f"dec:accept:{app_id}", "success"),
+         ("❌ Отклонить", f"dec:reject:{app_id}", "danger")],
+        [("💬 Написать заявителю", f"dec:reply:{app_id}", "primary")],
     ])
 
 
@@ -722,8 +852,8 @@ def handle_admin_callback(call, data: str) -> None:
             "или нажмите «Без причины»."
         )
         msg = bot.send_message(uid, prompt, reply_markup=markup([
-            [("Без причины", f"dec:skipreason:{app_id}")],
-            [("Отмена", "dec:canceladmin")],
+            [("Без причины", f"dec:skipreason:{app_id}", "danger")],
+            [("Отмена", "dec:canceladmin", None)],
         ]))
         set_admin_state(uid, {"flow": "reject_reason", "app_id": app_id,
                               "message_id": msg.message_id})
@@ -745,7 +875,7 @@ def handle_admin_callback(call, data: str) -> None:
             "Напишите текст одним сообщением — бот перешлёт его в личку заявителя."
         )
         msg = bot.send_message(uid, prompt, reply_markup=markup([
-            [("Отмена", "dec:canceladmin")],
+            [("Отмена", "dec:canceladmin", "danger")],
         ]))
         set_admin_state(uid, {"flow": "admin_reply", "app_id": app_id,
                               "message_id": msg.message_id})
@@ -820,7 +950,8 @@ def cmd_start(message):
     uid = message.from_user.id
     clear_admin_state(uid)
     msg = bot.send_message(
-        uid, main_menu_text(), reply_markup=main_menu_kb(), disable_web_page_preview=True
+        uid, main_menu_text(uid), reply_markup=main_menu_kb(uid),
+        disable_web_page_preview=True,
     )
     set_state(uid, {
         "flow": "menu",
@@ -839,8 +970,8 @@ def cmd_cancel(message):
     clear_admin_state(uid)
     msg = bot.send_message(
         uid,
-        "❌ Действие отменено.\n\n" + main_menu_text(),
-        reply_markup=main_menu_kb(),
+        "❌ Действие отменено.\n\n" + main_menu_text(uid),
+        reply_markup=main_menu_kb(uid),
         disable_web_page_preview=True,
     )
     set_state(uid, {
@@ -871,6 +1002,15 @@ def cmd_my(message):
         return
     st = get_state(message.from_user.id) or {"user": user_info(message.from_user)}
     show_my(message.from_user.id, st)
+
+
+@bot.message_handler(commands=["style", "color", "theme"])
+def cmd_style(message):
+    if not _private(message):
+        return
+    uid = message.from_user.id
+    st = get_state(uid) or {"user": user_info(message.from_user)}
+    show_style(uid, st)
 
 
 @bot.message_handler(commands=["id"])
@@ -938,7 +1078,7 @@ def on_callback(call):
                     uid, st,
                     "⏳ У вас уже есть заявка на рассмотрении. Дождитесь решения.\n\n"
                     "📂 /my — статус",
-                    markup([[("◀️ В меню", "menu:main")]]), "menu",
+                    markup([[("◀️ В меню", "menu:main", None)]], uid), "menu",
                 )
             elif left:
                 show_blocked(uid, st, cooldown_text(left))
@@ -950,8 +1090,19 @@ def on_callback(call):
             show_help(uid, st)
         elif data == "menu:my":
             show_my(uid, st)
+        elif data == "menu:style":
+            show_style(uid, st)
         elif data == "nav:roles":
             show_roles(uid, st)
+
+        # --- цвет кнопок: любой из трёх, выбор запоминается ---------------
+        elif action == "style" and len(parts) > 2 and parts[1] == "set":
+            style = parts[2]
+            if style not in cfg.BUTTON_STYLES:
+                return
+            prefs.update(uid, button_style=style)
+            ack(f"Цвет кнопок: {cfg.STYLE_EMOJI[style]} {cfg.BUTTON_STYLES[style]}")
+            show_style(uid, st, saved=style)
 
         # --- выбор направления ---------------------------------------------
         elif action == "role" and len(parts) > 1:
@@ -1066,6 +1217,7 @@ def main() -> None:
         bot.set_my_commands([
             types.BotCommand("start", "Главное меню и подача заявки"),
             types.BotCommand("my", "Мои заявки и их статусы"),
+            types.BotCommand("style", "Цвет кнопок: синий, зелёный, красный"),
             types.BotCommand("help", "Как подать заявку"),
             types.BotCommand("about", "О проектах и ролях"),
             types.BotCommand("cancel", "Отменить заполнение анкеты"),

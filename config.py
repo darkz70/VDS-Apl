@@ -155,6 +155,26 @@ LINK_ALLOWED_DOMAINS = (
 # --- Антиспам: кулдаун на отправку заявок (по умолчанию 1 час) ------------
 APPLICATION_COOLDOWN_SEC = _env_int("APPLICATION_COOLDOWN_SEC", 3600)
 
+# --- Оформление: цвет кнопок ---------------------------------------------
+# С Bot API 9.4 (февраль 2026) Telegram разрешает три цвета кнопок:
+# primary (синий), success (зелёный), danger (красный). Пользователь выбирает
+# любой из трёх кнопками в разделе «Цвет кнопок», выбор запоминается.
+BUTTON_STYLES: dict[str, str] = {
+    "primary": "Синий",
+    "success": "Зелёный",
+    "danger": "Красный",
+}
+STYLE_EMOJI: dict[str, str] = {
+    "primary": "🔵",
+    "success": "🟢",
+    "danger": "🔴",
+}
+DEFAULT_BUTTON_STYLE = _env("DEFAULT_BUTTON_STYLE").lower() or "primary"
+if DEFAULT_BUTTON_STYLE not in BUTTON_STYLES:
+    DEFAULT_BUTTON_STYLE = "primary"
+# Настройки пользователей (выбранный цвет кнопок) лежат рядом с заявками.
+PREFS_PATH = os.path.join(DATA_DIR, "prefs.json")
+
 STATUS_LABELS = {
     "pending": "🕓 На рассмотрении",
     "approved": "✅ Принята",

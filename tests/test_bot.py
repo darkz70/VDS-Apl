@@ -31,7 +31,7 @@ from telebot import types  # noqa: E402
 
 import bot as botmod  # noqa: E402
 import config as cfg  # noqa: E402
-from storage import ApplicationStore  # noqa: E402
+from storage import ApplicationStore, PrefsStore  # noqa: E402
 
 UPDATE_IDS = itertools.count(1)
 BOT_USER = {"id": 999999, "is_bot": True, "first_name": "TestBot",
@@ -176,6 +176,7 @@ class BotFlowTests(unittest.TestCase):
             botmod._states.clear()
             botmod._admin_states.clear()
         botmod.store = ApplicationStore(os.path.join(TMP, f"apps_{uuid.uuid4().hex}.json"))
+        botmod.prefs = PrefsStore(os.path.join(TMP, f"prefs_{uuid.uuid4().hex}.json"))
 
     # --- helpers ---------------------------------------------------------
     def push(self, raw: dict):
@@ -533,6 +534,83 @@ class BotFlowTests(unittest.TestCase):
         self.submit_helper(uid)
         self.say(uid, "/my")
         self.assertIn("Следующую заявку", self.last_text(uid))
+
+
+    def test_default_button_colors(self):
+        uid = 1500
+        self.say(uid, "/start")
+        buttons = {b["text"]: b for b in self.last_buttons(uid)}
+        self.assertEqual(buttons["📝 Подать заявку"]["style"], "success")
+        self.assertEqual(buttons["📂 Мои заявки"]["style"], cfg.DEFAULT_BUTTON_STYLE)
+        self.assertEqual(buttons["🎨 Цвет кнопок"]["style"], cfg.DEFAULT_BUTTON_STYLE)
+        self.assertIn("Тема:", self.last_text(uid))
+
+    def test_style_picker_offers_three_colors(self):
+        uid = 1501
+        self.say(uid, "/start")
+        self.click(uid, "menu:style")
+        self.assertIn("Цвет кнопок", self.last_text(uid))
+        buttons = self.last_buttons(uid)
+        color_buttons = {b["callback_data"]: b["style"] for b in buttons
+                         if b["callback_data"].startswith("style:set:")}
+        self.assertEqual(color_buttons, {
+            "style:set:primary": "primary",
+            "style:set:success": "success",
+            "style:set:danger": "danger",
+        })
+        self.assertEqual(cfg.BUTTON_STYLES["danger"], "Красный")
+
+    def test_style_choice_applies_and_persists(self):
+        uid = 1502
+        self.say(uid, "/start")
+        self.click(uid, "menu:style")
+        self.click(uid, "style:set:danger")
+        self.assertEqual(botmod.user_style(uid), "danger")
+        alerts = [c["params"].get("text", "") for c in self.api.calls
+                  if c["method"] == "answerCallbackQuery"]
+        self.assertTrue(any("Красный" in a for a in alerts))
+        self.assertIn("Выбран", self.last_text(uid))
+        # Выбор сохранён на диске и переживает рестарт бота
+        reloaded = PrefsStore(botmod.prefs.path)
+        self.assertEqual(reloaded.get(uid).get("button_style"), "danger")
+        # Меню перекрашивается в выбранный цвет
+        self.click(uid, "menu:main")
+        buttons = {b["text"]: b for b in self.last_buttons(uid)}
+        self.assertEqual(buttons["📂 Мои заявки"]["style"], "danger")
+
+    def test_green_and_blue_choices(self):
+        for style in ("primary", "success"):
+            uid = 1503
+            self.say(uid, "/start")
+            self.click(uid, "menu:style")
+            self.click(uid, f"style:set:{style}")
+            self.assertEqual(botmod.user_style(uid), style)
+            self.assertEqual(
+                PrefsStore(botmod.prefs.path).get(uid)["button_style"], style
+            )
+
+    def test_admin_decision_buttons_are_colored(self):
+        self.submit_helper(1510)
+        card = self.card_calls()[0]
+        kb = json.loads(card["params"]["reply_markup"])
+        styles = {b["text"]: b.get("style") for row in kb["inline_keyboard"] for b in row}
+        self.assertEqual(styles["✅ Принять"], "success")
+        self.assertEqual(styles["❌ Отклонить"], "danger")
+        self.assertEqual(styles["💬 Написать заявителю"], "primary")
+
+    def test_form_and_preview_semantic_colors(self):
+        uid = 1520
+        self.say(uid, "/start")
+        self.click(uid, "menu:apply")
+        self.click(uid, f"role:{cfg.HELPER}")
+        self.assertIn("▰", self.last_text(uid))       # полоса прогресса
+        self.assertIn("Вопрос 1 из 6", self.last_text(uid))
+        buttons = {b["text"]: b for b in self.last_buttons(uid)}
+        self.assertEqual(buttons["❌ Отмена"]["style"], "danger")
+        self.fill_answers(uid)
+        buttons = {b["text"]: b for b in self.last_buttons(uid)}
+        self.assertEqual(buttons["📨 Отправить заявку"]["style"], "success")
+        self.assertEqual(buttons["❌ Отмена"]["style"], "danger")
 
 
 class ValidationTests(unittest.TestCase):

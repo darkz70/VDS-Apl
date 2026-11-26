@@ -5,6 +5,9 @@
 applications.json
 applications.json.tmp
 applications.json.broken
+prefs.json
+prefs.json.tmp
+prefs.json.broken
 *.db
 *.log
 
