@@ -20,7 +20,7 @@ import telebot
 from telebot import types
 
 import config as cfg
-from storage import ApplicationStore, PrefsStore
+from storage import ApplicationStore, DraftStore, PrefsStore
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,6 +39,7 @@ bot = telebot.TeleBot(
 )
 store = ApplicationStore(cfg.DB_PATH)
 prefs = PrefsStore(cfg.PREFS_PATH)
+drafts = DraftStore(cfg.DRAFTS_PATH, cfg.DRAFT_TTL_DAYS)
 
 # Состояния анкет пользователей и отдельно — ожидание текста от админов.
 _states: dict[int, dict] = {}
@@ -344,8 +345,16 @@ def header(title: str, subtitle: str = "") -> str:
     return f"{line}\n{subtitle}" if subtitle else line
 
 
-def main_menu_text(uid: int | None = None) -> str:
+def main_menu_text(uid: int | None = None, draft: dict | None = None) -> str:
     style = user_style(uid)
+    draft_block = ""
+    if draft:
+        draft_block = (
+            f"{DIVIDER}\n"
+            "📝 <b>Незаконченная заявка</b>\n"
+            f"{draft_progress(draft)}\n"
+            "Черновик сохранён — можно продолжить с того же вопроса.\n\n"
+        )
     return (
         f"🏛 <b>Официальный бот заявок</b>\n"
         f"{DIVIDER}\n"
@@ -354,7 +363,8 @@ def main_menu_text(uid: int | None = None) -> str:
         "🛠 <b>Хелпер</b> — помощь игрокам и порядок на сервере\n"
         "📚 <b>Редактор Вики (Fandom)</b> — статьи, лор и оформление\n"
         f"{DIVIDER}\n"
-        "Заявку видят только два администратора, ответ придёт в этот чат.\n\n"
+        + draft_block
+        + "Заявку видят только два администратора, ответ придёт в этот чат.\n\n"
         f"🎨 Тема: {cfg.STYLE_EMOJI.get(style, '🔵')} "
         f"<b>{esc(cfg.BUTTON_STYLES.get(style, 'Синий'))}</b> · "
         "меняется в «Цвет кнопок»\n\n"
@@ -362,16 +372,21 @@ def main_menu_text(uid: int | None = None) -> str:
     )
 
 
-def main_menu_kb(uid: int | None = None):
-    return markup([
-        [("📝 Подать заявку", "menu:apply", "success")],
+def main_menu_kb(uid: int | None = None, draft: dict | None = None):
+    rows = []
+    if draft:
+        rows.append([("▶️ Продолжить заявку", "menu:resume", "success")])
+    rows += [
+        [("📝 Подать заявку", "menu:apply", "primary" if draft else "success")],
         [("📂 Мои заявки", "menu:my"), ("🎨 Цвет кнопок", "menu:style")],
         [("ℹ️ О проектах", "menu:about"), ("❓ Как это работает", "menu:help")],
-    ], uid)
+    ]
+    return markup(rows, uid)
 
 
 def show_main(uid: int, st: dict) -> None:
-    show_screen(uid, st, main_menu_text(uid), main_menu_kb(uid), "menu")
+    draft = drafts.get(uid)
+    show_screen(uid, st, main_menu_text(uid, draft), main_menu_kb(uid, draft), "menu")
 
 
 def show_roles(uid: int, st: dict) -> None:
@@ -379,6 +394,7 @@ def show_roles(uid: int, st: dict) -> None:
     st.pop("projects", None)
     st.pop("answers", None)
     st.pop("step", None)
+    st.pop("edit", None)
     lines = [
         header("📝 Выберите направление", "Шаг 1 из 2 · анкета займёт 2–3 минуты"),
         "",
@@ -470,6 +486,8 @@ def show_help(uid: int, st: dict) -> None:
         "🔗 В вопросе про канал нужна ссылка только на <b>YouTube или Twitch</b>.",
         "⏳ Отправлять заявки можно <b>не чаще раза в час</b> — защита от спама.",
         "🎨 «Цвет кнопок» — три цвета на выбор, выбор запоминается.",
+        "💾 Черновик анкеты сохраняется: можно закрыть чат и продолжить позже.",
+        "✏️ На проверке любой ответ можно исправить кнопкой «✏️ N».",
         "",
         "<b>Команды</b>",
         "/start — главное меню",
@@ -531,17 +549,47 @@ def show_my(uid: int, st: dict) -> None:
 
 
 # =========================================================================
-# Анкета
+# Анкета: вопросы, черновик, проверка и отправка
 # =========================================================================
-def start_form(uid: int, st: dict, role_key: str, projects: list[str]) -> None:
+def draft_progress(draft: dict) -> str:
+    """Короткая строка о состоянии черновика для главного меню."""
+    role = cfg.ROLES.get(draft.get("role") or "", {})
+    total = len(role.get("questions") or []) or 0
+    step = min(int(draft.get("step") or 0), max(0, total - 1))
+    answered = len([a for a in draft.get("answers") or [] if a])
+    return (
+        f"{esc(role.get('label', 'Заявка'))} · вопрос {step + 1} из {total} · "
+        f"отвечено {answered} из {total}"
+    )
+
+
+def save_draft(uid: int, st: dict) -> None:
+    """Черновик сохраняется после каждого ответа и переживает рестарт бота."""
+    if not st.get("role") or st["role"] not in cfg.ROLES:
+        return
+    drafts.save(
+        uid,
+        role=st["role"],
+        projects=list(st.get("projects") or []),
+        answers=list(st.get("answers") or []),
+        step=int(st.get("step") or 0),
+    )
+
+
+def start_form(uid: int, st: dict, role_key: str, projects: list[str],
+               answers: list | None = None, step: int = 0) -> None:
     role = cfg.ROLES[role_key]
+    answers = list(answers or [])
+    answers += [None] * (len(role["questions"]) - len(answers))
     st.update({
         "role": role_key,
         "projects": list(projects),
-        "step": 0,
-        "answers": [None] * len(role["questions"]),
+        "step": max(0, min(int(step), len(role["questions"]) - 1)),
+        "answers": answers,
+        "edit": False,
     })
     set_state(uid, st)
+    save_draft(uid, st)
     show_question(uid, st)
 
 
@@ -549,9 +597,11 @@ def show_question(uid: int, st: dict) -> None:
     role = cfg.ROLES[st["role"]]
     idx = st["step"]
     total = len(role["questions"])
+    question = role["questions"][idx]
     percent = round((idx + 1) * 100 / max(1, total))
     lines = [
-        header(f"📝 {role['title']}", f"Шаг 2 из 2 · вопрос {idx + 1} из {total}"),
+        header(f"📝 {role['title']}",
+               f"Шаг 2 из 2 · вопрос {idx + 1} из {total}"),
     ]
     if st.get("projects"):
         lines.append(f"<b>Проекты:</b> {project_labels(st['projects'])}")
@@ -559,18 +609,25 @@ def show_question(uid: int, st: dict) -> None:
         "",
         f"{progress_bar(idx + 1, total)} <b>Вопрос {idx + 1} из {total}</b> · {percent}%",
         f"{DIVIDER}",
-        f"<b>{esc(role['questions'][idx])}</b>",
-        "",
+        f"<b>{esc(question)}</b>",
     ]
+    hint = (cfg.HINTS.get(st["role"]) or {}).get(idx)
+    if hint:
+        lines += ["", f"💡 <i>{esc(hint)}</i>"]
     previous = st["answers"][idx]
     if previous:
-        lines += [f"<i>Ваш прошлый ответ:</i> {esc(previous[:200])}", ""]
-    lines.append(
+        lines += ["", f"<i>Сейчас записано:</i> {esc(previous[:200])}"]
+    lines += [
+        "",
         f"<i>Пришлите ответ одним сообщением (до {cfg.MAX_ANSWER_LEN} символов). "
-        "/cancel — отменить.</i>"
-    )
+        "Черновик сохраняется автоматически, /cancel — отменить.</i>",
+    ]
+    if st.get("edit"):
+        first = ("◀️ К проверке", "form:preview", None)
+    else:
+        first = ("◀️ Назад", "form:back", None)
     kb = markup([
-        [("◀️ Назад", "form:back", None), ("❌ Отмена", "form:cancel", "danger")],
+        [first, ("❌ Отмена", "form:cancel", "danger")],
     ], uid)
     show_screen(uid, st, "\n".join(lines), kb, "form")
 
@@ -591,20 +648,42 @@ def summary(st: dict) -> str:
     return "\n".join(lines).strip()
 
 
+def edit_row(total: int) -> list[list[tuple[str, str, str]]]:
+    """Кнопки «изменить ответ N» — по три в ряд."""
+    rows: list[list[tuple[str, str, str]]] = []
+    row: list[tuple[str, str, str]] = []
+    for idx in range(total):
+        row.append((f"✏️ {idx + 1}", f"form:edit:{idx}", None))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return rows
+
+
 def show_preview(uid: int, st: dict) -> None:
+    role = cfg.ROLES[st["role"]]
+    total = len(role["questions"])
+    answered = len([a for a in st["answers"] if a])
     text = "\n".join([
-        header("🔍 Проверьте заявку перед отправкой", "Анкета заполнена полностью"),
+        header("🔍 Проверьте заявку перед отправкой",
+               f"Отвечено {answered} из {total} · всё можно исправить"),
         "",
         summary(st),
         "",
-        "<i>Если всё верно — отправляйте. Заявку увидят только администраторы.</i>",
+        "<i>Нажмите «✏️ N», чтобы изменить конкретный ответ. "
+        "Заявку увидят только администраторы.</i>",
     ])
-    kb = markup([
-        [("📨 Отправить заявку", "form:submit", "success")],
-        [("✏️ Заполнить заново", "form:restart", None),
-         ("◀️ Последний вопрос", "form:back", None)],
-        [("❌ Отмена", "form:cancel", "danger")],
-    ], uid)
+    kb = markup(
+        [[("📨 Отправить заявку", "form:submit", "success")]]
+        + edit_row(total)
+        + [
+            [("✏️ Заполнить заново", "form:restart", None)],
+            [("❌ Отмена", "form:cancel", "danger")],
+        ],
+        uid,
+    )
     show_screen(uid, st, text, kb, "preview")
 
 
@@ -626,10 +705,17 @@ def handle_form_answer(message, st: dict, text: str) -> None:
         return
     total = len(cfg.ROLES[st["role"]]["questions"])
     st["answers"][st["step"]] = text
+    save_draft(uid, st)
+    if st.get("edit"):
+        # Правка отдельного ответа: возвращаемся к проверке заявки.
+        st["edit"] = False
+        show_preview(uid, st)
+        return
     st["step"] += 1
     if st["step"] >= total:
         show_preview(uid, st)
     else:
+        save_draft(uid, st)
         show_question(uid, st)
 
 
@@ -661,6 +747,7 @@ def submit_application(uid: int, st: dict) -> None:
         ],
         created_at=now_iso(),
     )
+    drafts.delete(uid)
     notify_admins(app)
     number = f"№{app['id']:04d}"
     text = "\n".join([
@@ -689,31 +776,34 @@ def submit_application(uid: int, st: dict) -> None:
 # Рассылка администраторам и решения
 # =========================================================================
 def format_application(app: dict) -> str:
+    """Карточка заявки для администраторов: заявитель, анкета, статус."""
     role = cfg.ROLES.get(app["role"], {"label": app["role"]})
-    lines = [f"🆕 <b>Заявка №{app['id']:04d}</b>", ""]
-    lines.append(f"<b>Направление:</b> {esc(role['label'])}")
-    if app.get("projects"):
-        lines.append(f"<b>Проекты:</b> {project_labels(app['projects'])}")
-    username = f" (@{esc(app['username'])})" if app.get("username") else ""
-    lines += [
-        f"<b>От:</b> <a href=\"tg://user?id={app['user_id']}\">"
-        f"{esc(app.get('full_name'))}</a>{username} · <code>{app['user_id']}</code>",
-        f"<b>Подана:</b> {esc(fmt_dt(app.get('created_at')))}",
-        "",
+    username = f" @{esc(app['username'])}" if app.get("username") else ""
+    answers = app.get("answers") or []
+    lines = [
+        f"🆕 <b>Заявка №{app['id']:04d}</b> · {esc(role['label'])}",
+        DIVIDER,
+        f"👤 <a href=\"tg://user?id={app['user_id']}\">"
+        f"{esc(app.get('full_name'))}</a>{username}",
+        f"🆔 <code>{app['user_id']}</code>",
+        f"🕓 {esc(fmt_dt(app.get('created_at')))}",
     ]
-    for idx, item in enumerate(app.get("answers", []), 1):
-        answer = str(item.get("a", ""))
+    if app.get("projects"):
+        lines.append(f"🎬 <b>Проекты:</b> {project_labels(app['projects'])}")
+    lines += ["", f"<b>Анкета</b> · {len(answers)} вопросов", ""]
+    for idx, item in enumerate(answers, 1):
+        answer = str(item.get("a", "")) or "—"
         if len(answer) > cfg.CARD_ANSWER_LIMIT:
             answer = answer[: cfg.CARD_ANSWER_LIMIT] + "…"
         lines += [f"<b>{idx}. {esc(item.get('q', ''))}</b>", esc(answer), ""]
     status = cfg.STATUS_LABELS.get(app.get("status"), app.get("status", ""))
-    lines.append(f"<b>Статус:</b> {esc(status)}")
+    lines += [DIVIDER, f"<b>Статус:</b> {esc(status)}"]
     if app.get("decided_at"):
         who = app.get("decided_by_name") or app.get("decided_by") or "администратор"
         lines.append(f"<b>Решение:</b> {esc(who)} · {esc(fmt_dt(app['decided_at']))}")
     if app.get("reason"):
         lines.append(f"<b>Причина отказа:</b> {esc(app['reason'])}")
-    return "\n".join(lines)
+    return "\n".join(lines).strip()
 
 
 def admin_keyboard(app_id: int):
@@ -949,8 +1039,9 @@ def cmd_start(message):
         return
     uid = message.from_user.id
     clear_admin_state(uid)
+    draft = drafts.get(uid)
     msg = bot.send_message(
-        uid, main_menu_text(uid), reply_markup=main_menu_kb(uid),
+        uid, main_menu_text(uid, draft), reply_markup=main_menu_kb(uid, draft),
         disable_web_page_preview=True,
     )
     set_state(uid, {
@@ -968,9 +1059,10 @@ def cmd_cancel(message):
     uid = message.from_user.id
     clear_state(uid)
     clear_admin_state(uid)
+    drafts.delete(uid)
     msg = bot.send_message(
         uid,
-        "❌ Действие отменено.\n\n" + main_menu_text(uid),
+        "❌ Действие отменено. Черновик заявки удалён.\n\n" + main_menu_text(uid),
         reply_markup=main_menu_kb(uid),
         disable_web_page_preview=True,
     )
@@ -1083,11 +1175,49 @@ def on_callback(call):
             elif left:
                 show_blocked(uid, st, cooldown_text(left))
             else:
-                show_roles(uid, st)
+                draft = drafts.get(uid)
+                if draft:
+                    show_screen(
+                        uid, st,
+                        "\n".join([
+                            header("📝 Незаконченная заявка"),
+                            "",
+                            draft_progress(draft),
+                            "",
+                            "Можно продолжить с того же вопроса — ответы сохранены, "
+                            "или начать заявку заново.",
+                        ]),
+                        markup([
+                            [("▶️ Продолжить", "menu:resume", "success")],
+                            [("🆕 Начать новую", "form:new", None)],
+                            [("◀️ В меню", "menu:main", None)],
+                        ], uid),
+                        "menu",
+                    )
+                else:
+                    show_roles(uid, st)
         elif data == "menu:about":
             show_about(uid, st)
         elif data == "menu:help":
             show_help(uid, st)
+        elif data == "menu:resume":
+            draft = drafts.get(uid)
+            if not draft or draft.get("role") not in cfg.ROLES:
+                ack("Черновик не найден — начните заявку заново.", True)
+                show_main(uid, st)
+                return
+            if store.pending_for_user(uid):
+                ack("У вас уже есть заявка на рассмотрении.", True)
+                show_main(uid, st)
+                return
+            left = cooldown_left(uid)
+            if left:
+                show_blocked(uid, st, cooldown_text(left))
+                return
+            start_form(
+                uid, st, draft["role"], list(draft.get("projects") or []),
+                list(draft.get("answers") or []), int(draft.get("step") or 0),
+            )
         elif data == "menu:my":
             show_my(uid, st)
         elif data == "menu:style":
@@ -1135,6 +1265,7 @@ def on_callback(call):
         elif data == "form:back":
             if st.get("flow") == "preview":
                 st["step"] = len(cfg.ROLES[st["role"]]["questions"]) - 1
+                st["edit"] = True
                 show_question(uid, st)
             elif st.get("flow") == "form" and st.get("step", 0) > 0:
                 st["step"] -= 1
@@ -1143,10 +1274,25 @@ def on_callback(call):
                 show_projects(uid, st, list(st.get("projects") or []))
             else:
                 show_roles(uid, st)
+        elif data == "form:new":
+            drafts.delete(uid)
+            show_roles(uid, st)
         elif data == "form:restart":
+            drafts.delete(uid)
             start_form(uid, st, st["role"], list(st.get("projects") or []))
         elif data == "form:cancel":
+            drafts.delete(uid)
             show_main(uid, {"user": st.get("user"), "message_id": st.get("message_id")})
+        elif data == "form:preview" and st.get("role"):
+            st["edit"] = False
+            show_preview(uid, st)
+        elif action == "form" and len(parts) > 2 and parts[1] == "edit":
+            if not st.get("role") or parts[2] not in {str(i) for i in
+                                                      range(len(cfg.ROLES[st["role"]]["questions"]))}:
+                return
+            st["edit"] = True
+            st["step"] = int(parts[2])
+            show_question(uid, st)
         elif data == "form:submit" and st.get("flow") == "preview":
             submit_application(uid, st)
     finally:

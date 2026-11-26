@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from datetime import datetime, timezone
 from typing import Any
 
 
@@ -149,3 +150,65 @@ class PrefsStore:
             user_prefs.update(fields)
             _atomic_write_json(self.path, self._data)
             return dict(user_prefs)
+
+
+class DraftStore:
+    """Незаконченные анкеты: черновик переживает перезапуск бота.
+
+    Храним только то, что нужно для продолжения: роль, проекты, ответы и шаг.
+    Старые черновики автоматически считаются просроченными (см. ttl_days).
+    """
+
+    def __init__(self, path: str, ttl_days: int = 7):
+        self.path = path
+        self.ttl = max(1, int(ttl_days)) * 86400
+        self._lock = threading.RLock()
+        self._data: dict[str, Any] = {"drafts": {}}
+        self._load()
+
+    def _load(self) -> None:
+        if not os.path.exists(self.path):
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("drafts"), dict):
+                self._data = data
+        except (OSError, ValueError):
+            try:
+                os.replace(self.path, self.path + ".broken")
+            except OSError:
+                pass
+
+    def _is_fresh(self, draft: dict[str, Any]) -> bool:
+        try:
+            saved = datetime.fromisoformat(str(draft.get("saved_at", "")))
+        except (TypeError, ValueError):
+            return False
+        if saved.tzinfo is None:
+            saved = saved.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - saved).total_seconds() <= self.ttl
+
+    def get(self, user_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            draft = self._data["drafts"].get(str(int(user_id)))
+            if not isinstance(draft, dict):
+                return None
+            if not self._is_fresh(draft):
+                self.delete(user_id)
+                return None
+            return dict(draft)
+
+    def save(self, user_id: int, **fields: Any) -> dict[str, Any]:
+        with self._lock:
+            key = str(int(user_id))
+            draft = self._data["drafts"].setdefault(key, {})
+            draft.update(fields)
+            draft["saved_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            _atomic_write_json(self.path, self._data)
+            return dict(draft)
+
+    def delete(self, user_id: int) -> None:
+        with self._lock:
+            if self._data["drafts"].pop(str(int(user_id)), None) is not None:
+                _atomic_write_json(self.path, self._data)

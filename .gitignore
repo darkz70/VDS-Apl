@@ -8,6 +8,9 @@ applications.json.broken
 prefs.json
 prefs.json.tmp
 prefs.json.broken
+drafts.json
+drafts.json.tmp
+drafts.json.broken
 *.db
 *.log
 

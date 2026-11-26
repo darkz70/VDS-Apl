@@ -9,7 +9,7 @@ import atexit
 import itertools
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import shutil
 import tempfile
 import threading
@@ -31,7 +31,7 @@ from telebot import types  # noqa: E402
 
 import bot as botmod  # noqa: E402
 import config as cfg  # noqa: E402
-from storage import ApplicationStore, PrefsStore  # noqa: E402
+from storage import ApplicationStore, DraftStore, PrefsStore  # noqa: E402
 
 UPDATE_IDS = itertools.count(1)
 BOT_USER = {"id": 999999, "is_bot": True, "first_name": "TestBot",
@@ -177,6 +177,7 @@ class BotFlowTests(unittest.TestCase):
             botmod._admin_states.clear()
         botmod.store = ApplicationStore(os.path.join(TMP, f"apps_{uuid.uuid4().hex}.json"))
         botmod.prefs = PrefsStore(os.path.join(TMP, f"prefs_{uuid.uuid4().hex}.json"))
+        botmod.drafts = DraftStore(os.path.join(TMP, f"drafts_{uuid.uuid4().hex}.json"))
 
     # --- helpers ---------------------------------------------------------
     def push(self, raw: dict):
@@ -226,10 +227,15 @@ class BotFlowTests(unittest.TestCase):
         ]
 
     def fill_answers(self, uid: int, answers: list[str] | None = None):
+        """Отвечает на все оставшиеся вопросы текущей анкеты."""
+        st = botmod.get_state(uid) or {}
+        role = cfg.ROLES.get(st.get("role") or "")
+        total = len(role["questions"]) if role else 6
+        start = int(st.get("step") or 0)
+        default = ["Ответ %d" % (i + 1) for i in range(total)]
         # Второй ответ содержит ссылку — она обязательна для «Ваш канал» у КМ
-        default = ["Ответ %d" % i for i in range(1, 7)]
         default[1] = "https://youtube.com/@test_channel"
-        for text in answers or default:
+        for text in answers if answers is not None else default[start:]:
             self.say(uid, text)
 
     def submit_helper(self, uid: int) -> int:
@@ -348,7 +354,8 @@ class BotFlowTests(unittest.TestCase):
                 self.say(uid, "/start")
                 self.click(uid, "menu:apply")
                 self.click(uid, f"role:{role_key}")
-                self.assertIn("Вопрос 1 из 6", self.last_text(uid))
+                total = len(cfg.ROLES[role_key]["questions"])
+                self.assertIn(f"Вопрос 1 из {total}", self.last_text(uid))
                 self.assertNotIn("Выберите проект", self.last_text(uid))
                 self.fill_answers(uid)
                 self.click(uid, "form:submit")
@@ -417,7 +424,8 @@ class BotFlowTests(unittest.TestCase):
         self.click(uid, "menu:apply")
         self.click(uid, f"role:{cfg.HELPER}")
         self.say(uid, "<script>alert('x')</script> & <b>жирный</b>")
-        self.fill_answers(uid, ["Ответ %d" % i for i in range(2, 7)])
+        total = len(cfg.ROLES[cfg.HELPER]["questions"])
+        self.fill_answers(uid, ["Ответ %d" % i for i in range(2, total + 1)])
         self.click(uid, "form:submit")
         card_text = self.card_calls()[0]["params"]["text"]
         self.assertIn("&lt;script&gt;", card_text)
@@ -603,14 +611,156 @@ class BotFlowTests(unittest.TestCase):
         self.say(uid, "/start")
         self.click(uid, "menu:apply")
         self.click(uid, f"role:{cfg.HELPER}")
+        total = len(cfg.ROLES[cfg.HELPER]["questions"])
         self.assertIn("▰", self.last_text(uid))       # полоса прогресса
-        self.assertIn("Вопрос 1 из 6", self.last_text(uid))
+        self.assertIn(f"Вопрос 1 из {total}", self.last_text(uid))
+        self.assertIn("💡", self.last_text(uid))      # подсказка к вопросу
         buttons = {b["text"]: b for b in self.last_buttons(uid)}
         self.assertEqual(buttons["❌ Отмена"]["style"], "danger")
         self.fill_answers(uid)
         buttons = {b["text"]: b for b in self.last_buttons(uid)}
         self.assertEqual(buttons["📨 Отправить заявку"]["style"], "success")
         self.assertEqual(buttons["❌ Отмена"]["style"], "danger")
+
+
+    def test_helper_and_wiki_questions_are_new(self):
+        self.assertEqual(cfg.ROLES[cfg.HELPER]["questions"], [
+            "Ваш ник -",
+            "Сколько вам лет -",
+            "Ваш часовой пояс (например, UTC+3) -",
+            "Сколько часов в день готовы уделять серверу -",
+            "Опыт хелпера или модератора: где, как долго и что делали (если нет — «нет») -",
+            "Игрок нарушает правила, а старших модераторов нет онлайн. Ваши действия -",
+            "Какие команды и плагины знаете, что умеете проверять (логи, жалобы, читы) -",
+        ])
+        self.assertEqual(cfg.ROLES[cfg.WIKI_EDITOR]["questions"], [
+            "Ваш ник -",
+            "Ссылка на профиль Fandom (если нет — напишите «нет») -",
+            "Сколько вам лет -",
+            "Опыт редактирования вики: где, что и как долго правили (если нет — «нет») -",
+            "Какие разделы хотели бы вести (лор, персонажи, события, предметы…) -",
+            "Умеете ли работать с шаблонами, категориями, таблицами и источниками -",
+            "Сколько часов в неделю готовы уделять вики -",
+        ])
+        # Вопросы контент-мейкера остались ровно те, что задал заказчик
+        self.assertEqual(len(cfg.ROLES[cfg.CONTENT_MAKER]["questions"]), 6)
+
+    def test_preview_edit_buttons_and_answer_editing(self):
+        uid = 1600
+        self.say(uid, "/start")
+        self.click(uid, "menu:apply")
+        self.click(uid, f"role:{cfg.CONTENT_MAKER}")
+        self.click(uid, "proj:toggle:voidsmp")
+        self.click(uid, "proj:next")
+        self.fill_answers(uid)
+        self.assertIn("Проверьте заявку", self.last_text(uid))
+        edit_buttons = [b["callback_data"] for b in self.last_buttons(uid)
+                        if b["callback_data"].startswith("form:edit:")]
+        self.assertEqual(len(edit_buttons), len(cfg.ROLES[cfg.CONTENT_MAKER]["questions"]))
+
+        # Правим ответ №2 (канал) прямо из проверки
+        self.click(uid, "form:edit:1")
+        self.assertIn("Вопрос 2 из 6", self.last_text(uid))
+        self.assertTrue(any("К проверке" in b["text"] for b in self.last_buttons(uid)))
+        self.say(uid, "https://twitch.tv/new_channel")
+        # Возвращаемся к проверке, правка уже в тексте
+        self.assertIn("Проверьте заявку", self.last_text(uid))
+        self.assertIn("twitch.tv/new_channel", self.last_text(uid))
+
+        self.click(uid, "form:submit")
+        app = botmod.store.recent(1)[0]
+        self.assertEqual(app["answers"][1]["a"], "https://twitch.tv/new_channel")
+        self.assertEqual(len(app["answers"]), 6)
+
+    def test_draft_survives_restart(self):
+        uid = 1610
+        self.say(uid, "/start")
+        self.click(uid, "menu:apply")
+        self.click(uid, f"role:{cfg.HELPER}")
+        self.say(uid, "МойНик")
+        self.say(uid, "17")
+        self.assertEqual(botmod.get_state(uid)["step"], 2)
+        draft = botmod.drafts.get(uid)
+        self.assertEqual(draft["step"], 2)
+        self.assertEqual(draft["answers"][:2], ["МойНик", "17"])
+
+        # Имитируем перезапуск бота: память состояний пуста, файл черновика остался
+        with botmod._state_lock:
+            botmod._states.clear()
+        self.say(uid, "/start")
+        self.assertIn("Незаконченная заявка", self.last_text(uid))
+        self.assertIn("▶️ Продолжить заявку", [b["text"] for b in self.last_buttons(uid)])
+
+        self.click(uid, "menu:resume")
+        self.assertIn("Вопрос 3 из 7", self.last_text(uid))
+        self.assertEqual(botmod.get_state(uid)["answers"][:2], ["МойНик", "17"])
+        self.fill_answers(uid)
+        self.click(uid, "form:submit")
+        app = botmod.store.recent(1)[0]
+        self.assertEqual(app["answers"][0]["a"], "МойНик")
+        self.assertIsNone(botmod.drafts.get(uid))
+
+    def test_cancel_and_restart_clear_draft(self):
+        uid = 1620
+        self.say(uid, "/start")
+        self.click(uid, "menu:apply")
+        self.click(uid, f"role:{cfg.WIKI_EDITOR}")
+        self.say(uid, "ВикиНик")
+        self.assertIsNotNone(botmod.drafts.get(uid))
+        self.click(uid, "form:cancel")
+        self.assertIsNone(botmod.drafts.get(uid))
+        self.assertIn("Официальный бот заявок", self.last_text(uid))
+
+        # «Заполнить заново» тоже не оставляет старых ответов
+        self.click(uid, "menu:apply")
+        self.click(uid, f"role:{cfg.WIKI_EDITOR}")
+        self.say(uid, "ВикиНик")
+        self.fill_answers(uid)
+        self.click(uid, "form:restart")
+        self.assertIn("Вопрос 1 из 7", self.last_text(uid))
+        self.assertEqual(botmod.get_state(uid)["answers"][0], None)
+
+    def test_stale_draft_is_ignored(self):
+        uid = 1630
+        path = os.path.join(TMP, "drafts_ttl.json")
+        old = (datetime.now(timezone.utc)
+               - timedelta(days=cfg.DRAFT_TTL_DAYS + 1)).isoformat()
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"drafts": {str(uid): {
+                "role": cfg.HELPER, "projects": [], "step": 1,
+                "answers": ["Ник"] + [None] * 6, "saved_at": old,
+            }}}, fh, ensure_ascii=False)
+        store = DraftStore(path)
+        self.assertIsNone(store.get(uid))            # просроченный не отдаём
+        with open(path, encoding="utf-8") as fh:
+            self.assertNotIn(str(uid), json.load(fh)["drafts"])   # и удаляем
+        # Свежий черновик работает как обычно
+        store.save(uid, role=cfg.HELPER, projects=[], answers=["Ник"], step=1)
+        self.assertIsNotNone(store.get(uid))
+
+    def test_apply_with_draft_offers_continue_or_new(self):
+        uid = 1650
+        self.say(uid, "/start")
+        self.click(uid, "menu:apply")
+        self.click(uid, f"role:{cfg.HELPER}")
+        self.say(uid, "Ник")
+        self.click(uid, "menu:main")
+        self.click(uid, "menu:apply")
+        labels = [b["text"] for b in self.last_buttons(uid)]
+        self.assertIn("▶️ Продолжить", labels)
+        self.assertIn("🆕 Начать новую", labels)
+        self.assertIn("Незаконченная заявка", self.last_text(uid))
+        self.click(uid, "form:new")
+        self.assertIn("Выберите направление", self.last_text(uid))
+        self.assertIsNone(botmod.drafts.get(uid))
+
+    def test_admin_card_has_sections(self):
+        self.submit_helper(1640)
+        card = self.card_calls()[0]["params"]["text"]
+        for expected in ("🆕 <b>Заявка №0001</b>", "Анкета", "7 вопросов",
+                         "Статус", "На рассмотрении"):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, card)
 
 
 class ValidationTests(unittest.TestCase):
