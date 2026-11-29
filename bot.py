@@ -24,6 +24,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
+import requests
 import telebot
 from telebot import types
 
@@ -289,7 +290,7 @@ _error_reported_at: dict[str, float] = {}
 
 # Версия сборки: меняется при каждом заметном обновлении кода, чтобы по /diag
 # было видно, что на хостинге действительно новый файл, а не старый.
-BOT_VERSION = "2026.11.10.2"
+BOT_VERSION = "2026.11.10.3"
 
 
 def build_stamp() -> str:
@@ -323,7 +324,9 @@ def _notify_error(exception: Exception) -> None:
     """Пишем администраторам о падении обработчика (не чаще раза в 5 минут)."""
     key = f"{type(exception).__name__}:{str(exception)[:80]}"
     now = time.monotonic()
-    if now - _error_reported_at.get(key, 0.0) < 300:
+    last = _error_reported_at.get(key)
+    # именно None, а не 0.0: на свежем контейнере monotonic() ещё маленький
+    if last is not None and now - last < 300:
         return
     _error_reported_at[key] = now
     text = (
@@ -343,10 +346,26 @@ class _ErrorReporter(telebot.ExceptionHandler):
         return report_exception(exception)
 
 
+NETWORK_ERRORS = (
+    requests.exceptions.RequestException,
+    TimeoutError,
+)
+
+
+def is_network_error(exception: BaseException) -> bool:
+    """Сетевые сбои Telegram — не баг бота: их нечего слать админам."""
+    return isinstance(exception, NETWORK_ERRORS)
+
+
 def report_exception(exception: Exception) -> bool:
     """Глобальный обработчик: логируем, сообщаем админам, не роняем поллинг."""
     global _last_error
     _last_error = f"{type(exception).__name__}: {str(exception)[:300]}"
+    if is_network_error(exception):
+        # ReadTimeout/ConnectionError случаются на любом хостинге — пишем в лог,
+        # в личку админам не шлём, иначе бот засыпает их «ошибками» о сети.
+        log.warning("Сетевая ошибка Telegram: %s", exception)
+        return True
     log.exception("Ошибка при обработке обновления", exc_info=exception)
     _notify_error(exception)
     return True
@@ -1745,12 +1764,39 @@ def main() -> None:
         ])
     except Exception as exc:  # noqa: BLE001 — сеть может подняться позже
         log.warning("Не удалось обновить настройки бота при старте: %s", exc)
-    bot.infinity_polling(
-        timeout=30,
-        long_polling_timeout=25,
-        skip_pending=True,
-        logger_level=logging.INFO,
-    )
+    poll_forever()
+
+
+def poll_forever() -> None:
+    """Long polling с автоперезапуском: сеть до Telegram бывает нестабильной.
+
+    ReadTimeout и обрывы соединения — штатная ситуация на хостинге, поэтому
+    вместо падения процесса ждём пару секунд и продолжаем с того же места.
+    """
+    delay = 3
+    while True:
+        try:
+            bot.infinity_polling(
+                # read timeout заметно больше long_polling_timeout, иначе
+                # медленная сеть рвёт ожидание (ReadTimeout ... read timeout=30)
+                timeout=45,
+                long_polling_timeout=20,
+                skip_pending=True,
+                restart_on_change=False,
+                logger_level=logging.INFO,
+            )
+            return  # поллинг завершился сам (например, получен SIGINT)
+        except KeyboardInterrupt:
+            log.info("Остановка по Ctrl+C")
+            return
+        except Exception as exc:  # noqa: BLE001 — перезапускаем на любой сбой сети
+            if not is_network_error(exc):
+                log.exception("Поллинг упал, перезапускаю через %s с", delay)
+            else:
+                log.warning("Сеть недоступна (%s), перезапускаю через %s с",
+                            exc, delay)
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
 
 
 if __name__ == "__main__":

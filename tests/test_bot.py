@@ -1024,6 +1024,55 @@ class SendFallbackTests(unittest.TestCase):
         self.assertTrue(all("тестовая ошибка" in text for _, text in sent))
 
 
+class PollingRecoveryTests(unittest.TestCase):
+    """ReadTimeout на api.telegram.org не должен ронять бота и спамить админов."""
+
+    def test_network_error_is_not_reported_to_admins(self):
+        from unittest import mock
+        import requests
+
+        sent = []
+        original_error = botmod._last_error
+        botmod._error_reported_at.clear()
+        try:
+            with mock.patch.object(botmod.bot, "send_message",
+                                   lambda chat_id, text, **kw: sent.append(chat_id)):
+                handled = botmod.report_exception(
+                    requests.exceptions.ReadTimeout(
+                        "HTTPSConnectionPool(host='api.telegram.org', port=443): "
+                        "Read timed out. (read timeout=30)"
+                    )
+                )
+            self.assertTrue(handled)
+            self.assertIn("ReadTimeout", botmod._last_error)
+        finally:
+            botmod._last_error = original_error
+
+        self.assertEqual(sent, [], "админам не должно приходить сообщение о таймауте сети")
+
+    def test_polling_restarts_after_timeout(self):
+        from unittest import mock
+        import requests
+
+        calls = []
+        slept = []
+
+        def flaky(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise requests.exceptions.ReadTimeout("read timeout=45")
+
+        with mock.patch.object(botmod.bot, "infinity_polling", flaky), \
+                mock.patch.object(botmod.time, "sleep", slept.append):
+            botmod.poll_forever()
+
+        self.assertEqual(len(calls), 2, "после таймаута поллинг должен перезапуститься")
+        self.assertEqual(slept, [3])
+        self.assertEqual(calls[0]["long_polling_timeout"], 20)
+        # read timeout заметно больше long polling, иначе сеть рвёт ожидание
+        self.assertGreater(calls[0]["timeout"], calls[0]["long_polling_timeout"] + 10)
+
+
 class ValidationTests(unittest.TestCase):
     def test_has_link_generic(self):
         # Общий детектор ссылок используется только для необязательной ссылки
