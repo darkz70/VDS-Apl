@@ -256,8 +256,12 @@ class BotFlowTests(unittest.TestCase):
         total = len(role["questions"]) if role else 6
         start = int(st.get("step") or 0)
         default = ["Ответ %d" % (i + 1) for i in range(total)]
-        # Второй ответ содержит ссылку — она обязательна для «Ваш канал» у КМ
-        default[1] = "https://youtube.com/@test_channel"
+        role_key = st.get("role")
+        # Подставляем валидные ссылки туда, где они обязательны или ожидаются
+        for idx in cfg.LINK_REQUIRED.get(role_key, []):
+            default[idx] = "https://youtube.com/@test_channel"
+        for idx in cfg.LINK_OPTIONAL.get(role_key, []):
+            default[idx] = "https://voidsmp.fandom.com/wiki/User:Test"
         for text in answers if answers is not None else default[start:]:
             self.say(uid, text)
 
@@ -278,14 +282,16 @@ class BotFlowTests(unittest.TestCase):
         )
         for role in cfg.ROLES.values():
             self.assertTrue(role["questions"])
+        # Новый порядок: сначала канал (проверка YouTube/Twitch), потом опыт
         self.assertEqual(cfg.ROLES[cfg.CONTENT_MAKER]["questions"], [
-            "Ваш ник -",
             "Ваш канал -",
             "Сколько вы играете в майнкрафт -",
+            "Ваш ник -",
             "Ваш возраст -",
             'Ваша заявка (стримерам писать тут "стримы") -',
             "Какой уровень активности стримов и/или видеороликов вы планируете на ближайшие полгода -",
         ])
+        self.assertEqual(cfg.LINK_REQUIRED[cfg.CONTENT_MAKER], [0])
 
     def test_content_maker_both_projects_and_approval(self):
         uid = 111
@@ -324,7 +330,8 @@ class BotFlowTests(unittest.TestCase):
         self.assertIn("VoidSMP, Майнкилд", self.last_text(uid))
         self.click(uid, "proj:next")
         self.assertIn("Вопрос 1 из 6", self.last_text(uid))
-        self.assertIn("Ваш ник", self.last_text(uid))
+        self.assertIn("Ваш канал", self.last_text(uid))
+        self.assertIn("YouTube", self.last_text(uid))   # подсказка под вопросом
 
         self.fill_answers(uid)
         self.assertIn("Проверьте заявку", self.last_text(uid))
@@ -400,11 +407,11 @@ class BotFlowTests(unittest.TestCase):
         self.assertNotIn("VoidSMP, Майнкилд", self.last_text(uid))
         self.click(uid, "proj:next")
         self.assertIn("Вопрос 1 из 6", self.last_text(uid))
-        self.say(uid, "Мой ник")
+        self.say(uid, "https://twitch.tv/mynick")
         self.assertIn("Вопрос 2 из 6", self.last_text(uid))
         self.click(uid, "form:back")
         self.assertIn("Вопрос 1 из 6", self.last_text(uid))
-        self.assertIn("Мой ник", self.last_text(uid))
+        self.assertIn("twitch.tv/mynick", self.last_plain(uid))
         self.click(uid, "form:cancel")
         self.assertIn("Официальный бот заявок", self.last_text(uid))
 
@@ -480,11 +487,12 @@ class BotFlowTests(unittest.TestCase):
         self.click(uid, f"role:{cfg.CONTENT_MAKER}")
         self.click(uid, "proj:toggle:voidsmp")
         self.click(uid, "proj:next")
+        self.assertIn("Ваш канал", self.last_text(uid))     # канал — первый вопрос
         self.say(uid, "Darkz")
-        self.assertEqual(botmod.get_state(uid)["step"], 1)
+        self.assertEqual(botmod.get_state(uid)["step"], 0)
 
         self.say(uid, "просто название канала без адреса")
-        self.assertEqual(botmod.get_state(uid)["step"], 1)  # ответ не принят
+        self.assertEqual(botmod.get_state(uid)["step"], 0)  # ответ не принят
         errors = [
             c["params"].get("text", "") for c in self.api.calls
             if c["method"] == "sendMessage"
@@ -495,19 +503,54 @@ class BotFlowTests(unittest.TestCase):
 
         # Telegram-ссылка больше не проходит
         self.say(uid, "https://t.me/voidsmp")
-        self.assertEqual(botmod.get_state(uid)["step"], 1)
+        self.assertEqual(botmod.get_state(uid)["step"], 0)
 
         self.say(uid, "https://youtube.com/@darkz")
-        self.assertEqual(botmod.get_state(uid)["step"], 2)
-        self.assertIn("Вопрос 3 из 6", self.last_text(uid))
+        self.assertEqual(botmod.get_state(uid)["step"], 1)
+        self.assertIn("Вопрос 2 из 6", self.last_text(uid))
         self.say(uid, "5 лет")
         self.say(uid, "16")
         self.say(uid, "стримы")
         self.say(uid, "3 стрима в неделю")
+        self.say(uid, "2 стрима в неделю и 1 видео в месяц")
         self.assertIn("Проверьте заявку", self.last_text(uid))
         self.click(uid, "form:submit")
         app = botmod.store.recent(1)[0]
-        self.assertIn("youtube.com", app["answers"][1]["a"])
+        self.assertIn("youtube.com", app["answers"][0]["a"])
+
+    def test_answer_message_deleted_and_shown_in_bot_message(self):
+        """Ответ пользователя исчезает из чата и попадает в сообщение бота."""
+        uid = 1610
+        self.say(uid, "/start")
+        self.click(uid, "menu:apply")
+        self.click(uid, f"role:{cfg.HELPER}")
+        total = len(cfg.ROLES[cfg.HELPER]["questions"])
+
+        self.say(uid, "Тестовый ник")
+        deletes = [
+            c for c in self.api.calls if c["method"] == "deleteMessage"
+            and str(c["params"].get("chat_id")) == str(uid)
+        ]
+        self.assertEqual(len(deletes), 1, "сообщение с ответом должно удаляться")
+        self.assertTrue(deletes[0]["params"].get("message_id"))
+
+        text = self.last_plain(uid)
+        self.assertIn("Тестовый ник", text)          # ответ виден в сообщении бота
+        self.assertIn("Записано", text)
+        self.assertIn(f"Вопрос 2 из {total}", text)  # и сразу следующий вопрос
+
+    def test_answer_not_deleted_when_invalid(self):
+        """Невалидный ответ не удаляем — человеку нужно увидеть, что не так."""
+        uid = 1620
+        self.say(uid, "/start")
+        self.click(uid, "menu:apply")
+        self.click(uid, f"role:{cfg.CONTENT_MAKER}")
+        self.click(uid, "proj:toggle:voidsmp")
+        self.click(uid, "proj:next")
+        self.say(uid, "нет канала")
+        deletes = [c for c in self.api.calls if c["method"] == "deleteMessage"]
+        self.assertEqual(deletes, [])
+        self.assertEqual(botmod.get_state(uid)["step"], 0)
 
     def test_wiki_profile_link_optional(self):
         cases = [
@@ -1174,15 +1217,15 @@ class ValidationTests(unittest.TestCase):
         ]
         for text in accepted:
             with self.subTest(accepted=text):
-                self.assertIsNone(botmod.link_error(cfg.CONTENT_MAKER, 1, text))
+                self.assertIsNone(botmod.link_error(cfg.CONTENT_MAKER, 0, text))
         for text in rejected:
             with self.subTest(rejected=text):
-                self.assertIsNotNone(botmod.link_error(cfg.CONTENT_MAKER, 1, text))
+                self.assertIsNotNone(botmod.link_error(cfg.CONTENT_MAKER, 0, text))
 
     def test_link_error_rules(self):
-        self.assertIsNotNone(botmod.link_error(cfg.CONTENT_MAKER, 1, "нет канала"))
-        self.assertIsNotNone(botmod.link_error(cfg.CONTENT_MAKER, 1, "t.me/voidsmp"))
-        self.assertIsNone(botmod.link_error(cfg.CONTENT_MAKER, 0, "без ссылки"))
+        self.assertIsNotNone(botmod.link_error(cfg.CONTENT_MAKER, 0, "нет канала"))
+        self.assertIsNotNone(botmod.link_error(cfg.CONTENT_MAKER, 0, "t.me/voidsmp"))
+        self.assertIsNone(botmod.link_error(cfg.CONTENT_MAKER, 1, "без ссылки"))
         self.assertIsNone(botmod.link_error(cfg.WIKI_EDITOR, 1, "нет"))
         # У вики ссылка на Fandom по-прежнему принимается
         self.assertIsNone(botmod.link_error(

@@ -290,7 +290,7 @@ _error_reported_at: dict[str, float] = {}
 
 # Версия сборки: меняется при каждом заметном обновлении кода, чтобы по /diag
 # было видно, что на хостинге действительно новый файл, а не старый.
-BOT_VERSION = "2026.11.10.4"
+BOT_VERSION = "2026.11.10.5"
 
 
 def build_stamp() -> str:
@@ -946,7 +946,17 @@ def start_form(uid: int, st: dict, role_key: str, projects: list[str],
     show_question(uid, st)
 
 
-def show_question(uid: int, st: dict) -> None:
+def delete_user_message(chat_id: int, message_id: int | None) -> None:
+    """Убираем из чата сообщение с ответом — оно уже сохранено в анкете."""
+    if not cfg.DELETE_ANSWER_MESSAGES or not message_id:
+        return
+    try:
+        bot.delete_message(chat_id, message_id)
+    except Exception as exc:  # noqa: BLE001 — старше 48 ч клиент удалить не даст
+        log.debug("Не удалось удалить сообщение %s: %s", message_id, exc)
+
+
+def show_question(uid: int, st: dict, note: str | None = None) -> None:
     role = cfg.ROLES[st["role"]]
     idx = st["step"]
     total = len(role["questions"])
@@ -964,6 +974,9 @@ def show_question(uid: int, st: dict) -> None:
         f"{DIVIDER}",
         f"**{esc(question)}**",
     ]
+    if note:
+        # Ответ уже сохранён и показан здесь — само сообщение пользователя удалено
+        lines += ["", f":check: **Записано:** {esc(note)}"]
     hint = (cfg.HINTS.get(st["role"]) or {}).get(idx)
     if hint:
         lines += ["", f"💡 __{esc(hint)}__"]
@@ -1058,7 +1071,9 @@ def handle_form_answer(message, st: dict, text: str) -> None:
         return
     total = len(cfg.ROLES[st["role"]]["questions"])
     st["answers"][st["step"]] = text
+    saved = text if len(text) <= cfg.CARD_ANSWER_LIMIT else text[:cfg.CARD_ANSWER_LIMIT] + "…"
     save_draft(uid, st)
+    delete_user_message(message.chat.id, message.message_id)
     if st.get("edit"):
         # Правка отдельного ответа: возвращаемся к проверке заявки.
         st["edit"] = False
@@ -1069,7 +1084,7 @@ def handle_form_answer(message, st: dict, text: str) -> None:
         show_preview(uid, st)
     else:
         save_draft(uid, st)
-        show_question(uid, st)
+        show_question(uid, st, note=saved)
 
 
 def submit_application(uid: int, st: dict) -> None:
