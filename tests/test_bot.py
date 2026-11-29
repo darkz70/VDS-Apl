@@ -8,6 +8,7 @@ from __future__ import annotations
 import atexit
 import itertools
 import json
+import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -1071,6 +1072,65 @@ class PollingRecoveryTests(unittest.TestCase):
         self.assertEqual(calls[0]["long_polling_timeout"], 20)
         # read timeout заметно больше long polling, иначе сеть рвёт ожидание
         self.assertGreater(calls[0]["timeout"], calls[0]["long_polling_timeout"] + 10)
+
+
+class SingleInstanceTests(unittest.TestCase):
+    """409 Conflict: второй поллинг того же токена — объясняем и не спамим."""
+
+    def test_conflict_is_explained_once(self):
+        from unittest import mock
+
+        sent = []
+        original = botmod._conflict_reported
+        botmod._conflict_reported = False
+
+        def fake_send(chat_id, text, **kwargs):
+            sent.append((chat_id, text))
+            return "ok"
+
+        try:
+            with mock.patch.object(botmod.bot, "send_message", fake_send):
+                watcher = botmod._ConflictCatcher(level=logging.ERROR)
+                record = logging.LogRecord(
+                    "telebot", logging.ERROR, __file__, 1,
+                    "Infinity polling exception: A request to the Telegram API was "
+                    "unsuccessful. Error code: 409. Description: Conflict: terminated "
+                    "by other getUpdates request; make sure that only one bot instance "
+                    "is running", None, None,
+                )
+                watcher.emit(record)
+                self.assertEqual({chat for chat, _ in sent}, set(cfg.ADMIN_IDS))
+                self.assertTrue(all("409" in text for _, text in sent))
+
+                before = len(sent)
+                watcher.emit(record)   # повторно не пишем
+                self.assertEqual(len(sent), before)
+        finally:
+            botmod._conflict_reported = original
+
+    def test_other_log_lines_are_ignored(self):
+        from unittest import mock
+
+        sent = []
+        original = botmod._conflict_reported
+        botmod._conflict_reported = False
+        try:
+            with mock.patch.object(botmod.bot, "send_message",
+                                   lambda chat_id, text, **kw: sent.append(chat_id)):
+                watcher = botmod._ConflictCatcher(level=logging.ERROR)
+                watcher.emit(logging.LogRecord(
+                    "telebot", logging.ERROR, __file__, 1, "Read timeout", None, None))
+                self.assertEqual(sent, [])
+                self.assertFalse(botmod._conflict_reported)
+        finally:
+            botmod._conflict_reported = original
+
+    def test_instance_lock_lives_in_data_dir(self):
+        self.assertTrue(botmod.LOCK_PATH.startswith(cfg.DATA_DIR))
+        handle = botmod.acquire_instance_lock()
+        self.assertIsNotNone(handle)
+        self.assertTrue(os.path.exists(botmod.LOCK_PATH))
+        handle.close()
 
 
 class ValidationTests(unittest.TestCase):

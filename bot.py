@@ -290,7 +290,7 @@ _error_reported_at: dict[str, float] = {}
 
 # Версия сборки: меняется при каждом заметном обновлении кода, чтобы по /diag
 # было видно, что на хостинге действительно новый файл, а не старый.
-BOT_VERSION = "2026.11.10.3"
+BOT_VERSION = "2026.11.10.4"
 
 
 def build_stamp() -> str:
@@ -344,6 +344,87 @@ def _notify_error(exception: Exception) -> None:
 class _ErrorReporter(telebot.ExceptionHandler):
     def handle(self, exception):
         return report_exception(exception)
+
+
+# --- один экземпляр бота и понятная ошибка 409 -----------------------------
+
+LOCK_PATH = os.path.join(cfg.DATA_DIR, "bot.lock")
+_instance_lock = None
+
+
+def acquire_instance_lock(path: str = LOCK_PATH):
+    """Блокировка на файле в DATA_DIR: второй процесс не начнёт поллинг.
+
+    Возвращает открытый файл (держать ссылку, пока жив процесс) либо None,
+    если платформа не поддерживает fcntl. Если блокировка занята — ждём,
+    пока первый экземпляр не остановится, и подхватываем работу.
+    """
+    global _instance_lock
+    try:
+        import fcntl
+    except ImportError:  # Windows/локальная разработка — блокировка не нужна
+        return None
+    try:
+        handle = open(path, "a+", encoding="utf-8")
+    except OSError as exc:
+        log.warning("Не удалось открыть файл блокировки %s: %s", path, exc)
+        return None
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log.warning(
+            "Уже работает другой экземпляр бота (блокировка %s). "
+            "Ждём, пока он остановится — второй поллинг получит 409 Conflict.",
+            path,
+        )
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        except OSError as exc:
+            log.error("Не удалось дождаться блокировки: %s", exc)
+            return None
+        log.info("Блокировка освободилась — продолжаем работу")
+    _instance_lock = handle
+    return handle
+
+
+_conflict_reported = False
+
+
+def notify_conflict() -> None:
+    """Один раз за запуск объясняем админам, что такое 409 Conflict."""
+    global _conflict_reported
+    if _conflict_reported:
+        return
+    _conflict_reported = True
+    text = (
+        "⚠️ Telegram: код 409 Conflict\n"
+        "Бот получает обновления из двух мест одновременно.\n\n"
+        "Проверьте на Bothost: не запущен ли проект дважды (основной процесс + "
+        "второй процесс/воркер), нет ли второй копии проекта и не запущен ли "
+        "этот же токен локально. Оставьте один экземпляр и перезапустите его."
+    )
+    for admin_id in cfg.ADMIN_IDS:
+        try:
+            _call_without_parse_mode(bot.send_message, (admin_id,), text, {})
+        except Exception:  # noqa: BLE001 — нечего делать, если админ недоступен
+            log.exception("Не удалось сообщить о 409 админу %s", admin_id)
+
+
+class _ConflictCatcher(logging.Handler):
+    """telebot глушит 409 внутри infinity_polling — ловим его в логах."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001
+            return
+        if "409" not in message and "Conflict" not in message:
+            return
+        notify_conflict()
+
+
+def install_conflict_catcher() -> None:
+    telebot.logger.addHandler(_ConflictCatcher(level=logging.ERROR))
 
 
 NETWORK_ERRORS = (
@@ -1764,6 +1845,8 @@ def main() -> None:
         ])
     except Exception as exc:  # noqa: BLE001 — сеть может подняться позже
         log.warning("Не удалось обновить настройки бота при старте: %s", exc)
+    acquire_instance_lock()
+    install_conflict_catcher()
     poll_forever()
 
 
