@@ -290,7 +290,7 @@ _error_reported_at: dict[str, float] = {}
 
 # Версия сборки: меняется при каждом заметном обновлении кода, чтобы по /diag
 # было видно, что на хостинге действительно новый файл, а не старый.
-BOT_VERSION = "2026.11.10.5"
+BOT_VERSION = "2026.11.10.6"
 
 
 def build_stamp() -> str:
@@ -847,9 +847,6 @@ def show_help(uid: int, st: dict) -> None:
         "/help — эта справка",
         "",
         "__Пока заявка на рассмотрении, подать вторую нельзя.__",
-        "",
-        "**Для администраторов:** /apps — последние заявки, "
-        "/diag — диагностика, /getemoji — ID премиум-эмодзи.",
     ])
     show_screen(uid, st, text, markup([[("◀️ В меню", "menu:main")]], uid), "menu")
 
@@ -1848,7 +1845,9 @@ def main() -> None:
         log.info("Авторизован как @%s (id %s)", me.username, me.id)
         # Работаем через long polling: вебхук (если был) мешает getUpdates.
         bot.delete_webhook()
-        bot.set_my_commands([  # /colortest намеренно не публикуем: это служебная проверка
+        # В списке команд только то, что нужно обычному человеку.
+        # /apps, /diag, /getemoji и /colortest — служебные, их знают админы.
+        bot.set_my_commands([
 
             types.BotCommand("start", "Главное меню и подача заявки"),
             types.BotCommand("my", "Мои заявки и их статусы"),
@@ -1856,7 +1855,6 @@ def main() -> None:
             types.BotCommand("about", "О проектах и ролях"),
             types.BotCommand("cancel", "Отменить заполнение анкеты"),
             types.BotCommand("id", "Показать мой Telegram ID"),
-            types.BotCommand("apps", "Список заявок (админам)"),
         ])
     except Exception as exc:  # noqa: BLE001 — сеть может подняться позже
         log.warning("Не удалось обновить настройки бота при старте: %s", exc)

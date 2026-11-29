@@ -518,6 +518,15 @@ class BotFlowTests(unittest.TestCase):
         app = botmod.store.recent(1)[0]
         self.assertIn("youtube.com", app["answers"][0]["a"])
 
+    def test_help_has_no_admin_section(self):
+        uid = 1810
+        self.say(uid, "/start")
+        self.click(uid, "menu:help")
+        text = self.last_plain(uid)
+        self.assertIn("Как подать заявку", text)
+        for word in ("администратор", "/apps", "/diag", "/getemoji"):
+            self.assertNotIn(word, text.lower())
+
     def test_answer_message_deleted_and_shown_in_bot_message(self):
         """Ответ пользователя исчезает из чата и попадает в сообщение бота."""
         uid = 1610
