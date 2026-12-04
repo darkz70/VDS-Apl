@@ -106,14 +106,16 @@ def render(text: str, premium: bool = True) -> str:
         url = match.group("url")
         emoji = match.group("emoji")
         if bold is not None:
-            out.append("*" + bold + "*")
+            # внутри **…** символы всё равно нужно экранировать: Telegram
+            # требует \. и вне, и внутри сущностей (кроме кода)
+            out.append("*" + _escape_plain(bold) + "*")
         elif italic is not None:
-            out.append("_" + italic + "_")
+            out.append("_" + _escape_plain(italic) + "_")
         elif code is not None:
             out.append("`" + code.replace("\\", "\\\\").replace("`", "\\`") + "`")
         elif label is not None:
             safe_url = url.replace("\\", "\\\\").replace(")", "\\)")
-            out.append("[" + label + "](" + safe_url + ")")
+            out.append("[" + _escape_plain(label) + "](" + safe_url + ")")
         else:
             fallback = cfg.EMOJI_FALLBACK.get(emoji, "")
             emoji_id = cfg.PREMIUM_EMOJI.get(emoji)
@@ -290,7 +292,7 @@ _error_reported_at: dict[str, float] = {}
 
 # Версия сборки: меняется при каждом заметном обновлении кода, чтобы по /diag
 # было видно, что на хостинге действительно новый файл, а не старый.
-BOT_VERSION = "2026.11.10.6"
+BOT_VERSION = "2026.11.10.7"
 
 
 def build_stamp() -> str:

@@ -914,6 +914,92 @@ class RenderTests(unittest.TestCase):
         self.assertIn("🏛", rendered)
 
 
+class MarkdownValidityTests(unittest.TestCase):
+    """Каждый экран должен быть валидным MarkdownV2.
+
+    Telegram отклоняет сообщение, если вне сущностей остаётся неэкранированный
+    служебный символ (частая причина: «.__» внутри __курсива__). Проверяем все
+    экраны: ни одного «голого» служебного символа и парные разделители.
+    """
+
+    # Символы, которые у нас никогда не играют роль разметки
+    BARE = ".!-+=#{}|>"
+    PAIRS = ["*", "_", "~", "`"]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="mdt-")
+        os.environ.setdefault("BOT_TOKEN", "123456789:" + "A" * 35)
+        os.environ["DATA_DIR"] = cls.tmp
+        import importlib
+        cls.mod = importlib.reload(botmod)
+        cls.mod.store = ApplicationStore(os.path.join(cls.tmp, "apps.json"))
+        cls.mod.drafts = DraftStore(os.path.join(cls.tmp, "drafts.json"))
+        cls.mod._states.clear()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _screens(self):
+        mod = self.mod
+        cap = {}
+        mod.show_screen = lambda uid, st, text, kb, flow: cap.update(text=text)
+        user = {"id": 1, "name": "Тест", "username": "test"}
+        out = {"menu": mod.main_menu_text(1)}
+
+        mod.show_help(1, {"user": user}); out["help"] = cap["text"]
+        mod.show_about(1, {"user": user}); out["about"] = cap["text"]
+        mod.show_roles(1, {"user": user}); out["roles"] = cap["text"]
+        mod.show_projects(1, {"user": user, "role": mod.cfg.CONTENT_MAKER},
+                          ["voidsmp"]); out["projects"] = cap["text"]
+
+        for role_key in mod.cfg.ROLES:
+            total = len(mod.cfg.ROLES[role_key]["questions"])
+            st = {
+                "user": user, "role": role_key, "projects": ["voidsmp"],
+                "answers": [None] * total, "step": 0, "flow": "form",
+            }
+            mod.show_question(1, st, note="Проверка (ответ).")
+            out[f"question:{role_key}"] = cap["text"]
+
+            st["answers"] = [f"Ответ {i + 1} (с точкой)." for i in range(total)]
+            st["step"] = total
+            mod.show_preview(1, st)
+            out[f"preview:{role_key}"] = cap["text"]
+
+        mod.show_my(1, {"user": user}); out["my"] = cap["text"]
+        return out
+
+    def test_screens_are_valid_markdown(self):
+        for name, text in self._screens().items():
+            with self.subTest(screen=name):
+                rendered = self.mod.render(text)
+                bare, escaped, idx = [], 0, 0
+                while idx < len(rendered):
+                    ch = rendered[idx]
+                    if ch == "\\":
+                        idx += 2
+                        continue
+                    if ch in self.BARE:
+                        bare.append((ch, rendered[max(0, idx - 25):idx + 15]))
+                    idx += 1
+                self.assertEqual(bare, [], f"{name}: неэкранированные символы {bare}")
+                for pair in self.PAIRS:
+                    count = rendered.count(pair) - rendered.count("\\" + pair)
+                    self.assertEqual(count % 2, 0, f"{name}: непарный {pair}")
+
+    def test_dot_inside_italic_is_escaped(self):
+        rendered = self.mod.render("__Нельзя подавать вторую.__")
+        self.assertEqual(rendered, "_Нельзя подавать вторую\\._")
+
+    def test_bold_with_dot_is_escaped(self):
+        self.assertEqual(self.mod.render("**Шаг 2.**"), "*Шаг 2\\.*")
+
+    def test_manual_escape_is_not_doubled(self):
+        self.assertEqual(self.mod.render("**Готово\\.**"), "*Готово\\.*")
+
+
 class PremiumFallbackTests(unittest.TestCase):
     def test_message_falls_back_without_custom_emoji(self):
         from unittest import mock
